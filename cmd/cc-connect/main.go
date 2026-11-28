@@ -21,6 +21,7 @@ import (
 	"github.com/chenhg5/cc-connect/config"
 	"github.com/chenhg5/cc-connect/core"
 	"github.com/chenhg5/cc-connect/daemon"
+	"github.com/chenhg5/cc-connect/internal/claudechannel"
 	// Agent and platform imports are in separate plugin_*.go files
 	// controlled by build tags. See Makefile for selective compilation.
 )
@@ -232,6 +233,14 @@ var topLevelCommandHandlers = map[string]func([]string){
 }
 
 func main() {
+	// Claude's stdio transport and hooks must keep stdout free of CLI output.
+	if len(os.Args) > 1 && os.Args[1] == "claude-channel" {
+		if err := runClaudeChannel(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	// Agy hooks require stdout to contain only the final JSON decision. Handle
 	// this internal command before update checks, logging, or normal CLI setup.
 	if len(os.Args) > 1 && os.Args[1] == "_agy-permission-hook" {
@@ -347,6 +356,15 @@ func main() {
 
 	setupLogger(cfg.Log.Level, logWriter)
 
+	var nativeClaude *claudechannel.Broker
+	if cfg.NativeClaudeSocket != "" {
+		nativeClaude, err = claudechannel.Listen(cfg.NativeClaudeSocket)
+		if err != nil {
+			slog.Error("Claude Channel startup failed", "error", err)
+			os.Exit(1)
+		}
+	}
+
 	// run_as_user preflight + isolation audit. MUST run before any engine
 	// or agent is constructed. If any project fails, abort startup
 	// entirely — never half-spawn. See core/runas_check.go and
@@ -420,6 +438,13 @@ func main() {
 		}
 
 		engine := core.NewEngine(proj.Name, agent, platforms, sessionFile, lang)
+		if nativeClaude != nil {
+			project := proj.Name
+			nativeClaude.AddProject(project, platforms)
+			engine.SetInboundRoute(func(msg *core.Message, content string) (string, bool, error) {
+				return nativeClaude.Route(project, msg, content)
+			})
+		}
 		trackCfg := config.EffectiveTrack(&proj)
 		engine.SetTrackCfg(core.TrackCfg{
 			Enabled: *trackCfg.Enabled, DefaultEnabled: *trackCfg.DefaultEnabled,
@@ -1331,6 +1356,9 @@ func main() {
 	}
 
 	slog.Info("shutting down...")
+	if nativeClaude != nil {
+		nativeClaude.Close()
+	}
 	if mgmtSrv != nil {
 		mgmtSrv.Stop()
 	}

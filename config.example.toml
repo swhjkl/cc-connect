@@ -1,3 +1,17 @@
+# Optional: bridge already-running Claude CLI sessions over a user-owned Unix socket.
+# The socket directory must be private (0700); cc-connect creates it if missing.
+# native_claude_socket = "/home/you/.cc-connect/native-claude/claude.sock"
+#
+# Run cc-connect as usual, then start Claude with:
+#   cc-connect claude-channel launch <socket>
+# Use --resume <Claude UUID> after <socket> to reopen an existing conversation.
+# In your chat, /status shows the complete CC-Connect session key.
+#   cc-connect claude-channel list <socket>
+#   cc-connect claude-channel bind <socket> <project> <chat-session-key> <Claude UUID>
+# A bound chat routes plain text to Claude, while /codex <message> goes to the
+# project's configured agent. Use "unbind" with the socket, project and chat key
+# to restore regular routing. Launch loads a custom Channel in development mode.
+
 # cc-connect configuration
 # cc-connect 配置文件
 #

@@ -372,6 +372,7 @@ type Engine struct {
 	injectSender          bool
 	attachmentSendEnabled bool
 	startedAt             time.Time
+	inboundRoute          func(*Message, string) (string, bool, error)
 
 	providerSaveFunc        func(providerName string) error
 	providerAddSaveFunc     func(p ProviderConfig) error
@@ -1484,6 +1485,11 @@ func (e *Engine) SetBaseWorkDir(dir string) {
 
 func (e *Engine) SetProjectStateStore(store *ProjectStateStore) {
 	e.projectState = store
+}
+
+// SetInboundRoute installs an optional route before the default agent. Set it before Start.
+func (e *Engine) SetInboundRoute(route func(*Message, string) (string, bool, error)) {
+	e.inboundRoute = route
 }
 
 func (e *Engine) SetDataDir(dir string) {
@@ -2921,6 +2927,18 @@ func (e *Engine) startMessageRecallMonitor(sessionKey string) context.CancelFunc
 	return cancel
 }
 
+func (e *Engine) rejectBannedMessage(p Platform, msg *Message, content string) bool {
+	if strings.HasPrefix(content, "/") || strings.HasPrefix(content, "!") {
+		return false
+	}
+	if word := e.matchBannedWord(content); word != "" {
+		slog.Info("message blocked by banned word", "word", word, "user", msg.UserName)
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBannedWordBlocked))
+		return true
+	}
+	return false
+}
+
 func (e *Engine) handleMessage(p Platform, msg *Message) {
 	if msg.Recalled {
 		e.handleMessageRecall(p, msg)
@@ -2988,19 +3006,8 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		return
 	}
 
-	// Resolve aliases on user text BEFORE merging ExtraContent, so reply
-	// quotes and platform context survive alias resolution (PR #420 fix).
+	// Resolve aliases on user text before adding reply quotes.
 	content = e.resolveAlias(content)
-	directContent := content
-	if msg.ExtraContent != "" {
-		if content == "" {
-			msg.Content = msg.ExtraContent
-		} else {
-			msg.Content = msg.ExtraContent + "\n" + content
-		}
-	} else {
-		msg.Content = content
-	}
 
 	// Rate limit check (per-user role-based, then global fallback)
 	if !e.checkRateLimit(msg) {
@@ -3010,12 +3017,28 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		return
 	}
 
-	// Banned words check (skip for slash commands and ! shell shortcut)
-	if !strings.HasPrefix(content, "/") && !strings.HasPrefix(content, "!") {
-		if word := e.matchBannedWord(content); word != "" {
-			slog.Info("message blocked by banned word", "word", word, "user", msg.UserName)
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBannedWordBlocked))
+	if e.rejectBannedMessage(p, msg, content) {
+		return
+	}
+	if e.inboundRoute != nil {
+		routed, handled, err := e.inboundRoute(msg, content)
+		if err != nil {
+			slog.Warn("inbound route could not reach its session", "error", err)
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNativeSessionUnavailable))
 			return
+		}
+		if handled || routed != content && e.rejectBannedMessage(p, msg, routed) {
+			return
+		}
+		content = routed
+	}
+	directContent := content
+	msg.Content = content
+	if msg.ExtraContent != "" {
+		if content == "" {
+			msg.Content = msg.ExtraContent
+		} else {
+			msg.Content = msg.ExtraContent + "\n" + content
 		}
 	}
 

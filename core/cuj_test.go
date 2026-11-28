@@ -3687,3 +3687,37 @@ func TestCUJ_H4_FeishuTopicsKeepWorkspaceBindingsIsolated(t *testing.T) {
 		t.Fatalf("topic B changed after topic A unbind: %q", got)
 	}
 }
+
+func TestCUJ_H5_LinkedAndProjectSessionsShareChat(t *testing.T) {
+	env := newCUJEnv(t)
+	t.Cleanup(func() { _ = env.engine.Stop() })
+	env.engine.SetInboundRoute(func(msg *Message, content string) (string, bool, error) {
+		switch content {
+		case "native hello":
+			_ = env.plat.Reply(context.Background(), msg.ReplyCtx, "linked session echoed hello")
+			return "", true, nil
+		case "/codex project prompt":
+			return "project prompt", false, nil
+		case "native offline":
+			return "", true, errors.New("link offline")
+		default:
+			return content, false, nil
+		}
+	})
+
+	env.userSends("erin", "native hello")
+	if !env.sentContains("linked session echoed hello") {
+		t.Fatal("linked reply missing")
+	}
+
+	env.agent.setNextSessionEvents([]Event{{Type: EventResult, Content: "project agent replied", Done: true}}, 0)
+	env.userSends("erin", "/codex project prompt")
+	env.waitFor("project agent response", 2*time.Second, func() bool {
+		return env.sentContains("project agent replied")
+	})
+
+	env.userSends("erin", "native offline")
+	if !env.sentContains("The linked session could not accept this message.") {
+		t.Fatal("offline link should remain visible in chat")
+	}
+}

@@ -215,6 +215,7 @@ const (
 	MsgToolAllowedNew            MsgKey = "tool_allowed_new"
 	MsgError                     MsgKey = "error"
 	MsgSessionNotFound           MsgKey = "session_not_found"
+	MsgNativeSessionUnavailable  MsgKey = "native_session_unavailable"
 	MsgFailedToStartAgentSession MsgKey = "failed_to_start_agent_session"
 	MsgResumeFailed              MsgKey = "failed_to_resume_agent_session"
 	MsgFailedToDeleteSession     MsgKey = "failed_to_delete_session"
@@ -934,6 +935,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 會話已過期，請發送 /new 開始新會話",
 		LangJapanese:           "⚠️ セッションが期限切れです。/new で新しい会話を開始してください。",
 		LangSpanish:            "⚠️ Sesión expirada. Usa /new para iniciar una nueva conversación.",
+	},
+	MsgNativeSessionUnavailable: {
+		LangEnglish:            "The linked session could not accept this message.",
+		LangChinese:            "绑定的会话暂时无法接收这条消息。",
+		LangTraditionalChinese: "綁定的會話暫時無法接收這條訊息。",
+		LangJapanese:           "リンク先のセッションがこのメッセージを受信できませんでした。",
+		LangSpanish:            "La sesión vinculada no pudo recibir este mensaje.",
 	},
 	MsgFailedToStartAgentSession: {
 		LangEnglish:            "❌ Error: failed to start agent session",

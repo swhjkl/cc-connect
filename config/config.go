@@ -84,8 +84,9 @@ var configMu sync.Mutex
 var ConfigPath string
 
 type Config struct {
-	DataDir        string `toml:"data_dir"` // session store directory, default ~/.cc-connect
-	AttachmentSend string `toml:"attachment_send"`
+	DataDir            string `toml:"data_dir"` // session store directory, default ~/.cc-connect
+	AttachmentSend     string `toml:"attachment_send"`
+	NativeClaudeSocket string `toml:"native_claude_socket,omitempty"`
 	// Quiet is legacy: when true and [display] does not set thinking_messages / tool_messages,
 	// engines behave as if those flags were false. Per-project quiet overrides when set.
 	Quiet              *bool                   `toml:"quiet,omitempty"`

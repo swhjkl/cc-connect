@@ -536,6 +536,14 @@ type ConversationProvider interface {
 	GetConversation(ctx context.Context, sessionID string, limit int) (*ConversationSnapshot, error)
 }
 
+// AgentSessionResolver finds an exact session in the agent's current workspace.
+// A returned session must have the requested ID.
+// A nil result with no error means the session is unavailable in that workspace.
+// ErrNotSupported allows callers to fall back to ListSessions.
+type AgentSessionResolver interface {
+	ResolveSession(ctx context.Context, sessionID string) (*AgentSessionInfo, error)
+}
+
 // ConversationWindowProvider reads the ordered turn window from watermark to
 // the newest turn. covered is false when the backend cannot prove continuity
 // (for example, pagination was exhausted before watermark was found).

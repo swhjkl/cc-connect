@@ -32,6 +32,26 @@ type delayedLifecycleMirrorAgent struct {
 	listed      []AgentSessionInfo
 }
 
+type exactLifecycleMirrorAgent struct {
+	*blockingReconcileQuestionAgent
+	resolveStarted chan string
+	allowResolve   chan struct{}
+}
+
+func (a *exactLifecycleMirrorAgent) ResolveSession(ctx context.Context, id string) (*AgentSessionInfo, error) {
+	a.resolveStarted <- id
+	select {
+	case <-a.allowResolve:
+		return &AgentSessionInfo{ID: id, Summary: "new task"}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (*exactLifecycleMirrorAgent) ListSessions(context.Context) ([]AgentSessionInfo, error) {
+	return nil, errors.New("exact attach must not list sessions")
+}
+
 func (a *delayedLifecycleMirrorAgent) OpenConversationObserver(ctx context.Context, sessionID string) (ConversationObserver, error) {
 	a.openOnce.Do(func() { close(a.openStarted) })
 	select {
@@ -334,6 +354,89 @@ func TestSessionsAttach_SerializesRouteValidationAndPersistenceWithUnbind(t *tes
 	}
 	if e.workspaceBindings.LookupExact("project:project", "feishu:chat") == nil {
 		t.Fatal("stale unbind removed the route")
+	}
+}
+
+func TestSessionsAttach_ExactLookupAndStatusDoNotWaitForHistory(t *testing.T) {
+	const threadID = "thread-new"
+	root, worktree := t.TempDir(), t.TempDir()
+	agent := &exactLifecycleMirrorAgent{
+		blockingReconcileQuestionAgent: newBlockingReconcileQuestionAgent(mirrorTestSnapshot(threadID, ConversationTurn{})),
+		resolveStarted:                 make(chan string, 1),
+		allowResolve:                   make(chan struct{}),
+	}
+	p := newMirrorQuestionPlatform()
+	e := NewEngine("project", agent, []Platform{p}, "", LangEnglish)
+	t.Cleanup(e.cancel)
+	e.SetTrackCfg(TrackCfg{Enabled: true, DefaultEnabled: true, Notify: "never", SharedWrite: "observer_only"})
+	e.SetMultiWorkspace(root, filepath.Join(root, "bindings.json"))
+	sessionKey := "mirror:chat:user"
+	e.workspaceBindings.Bind("project:project", "mirror:chat", "", worktree)
+	ws := e.workspacePool.GetOrCreate(worktree)
+	ws.mu.Lock()
+	ws.agent = agent
+	ws.sessions = NewSessionManager(filepath.Join(root, "sessions.json"))
+	ws.mu.Unlock()
+
+	type callResult struct {
+		result *SessionControlResult
+		err    error
+	}
+	attached := make(chan callResult, 1)
+	stated := make(chan callResult, 1)
+	go func() {
+		result, err := e.SessionsAttach(sessionKey, threadID)
+		attached <- callResult{result, err}
+	}()
+	select {
+	case got := <-agent.resolveStarted:
+		if got != threadID {
+			t.Fatalf("resolved thread %q, want %q", got, threadID)
+		}
+	case got := <-attached:
+		t.Fatalf("attach returned before the exact lookup: %#v, %v", got.result, got.err)
+	case <-time.After(time.Second):
+		t.Fatal("attach did not start the exact lookup")
+	}
+	statusStarted := make(chan struct{})
+	go func() {
+		close(statusStarted)
+		result, err := e.SessionsStatus(sessionKey)
+		stated <- callResult{result, err}
+	}()
+	<-statusStarted
+	select {
+	case got := <-stated:
+		t.Fatalf("status returned before the in-flight attach committed: %#v, %v", got.result, got.err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(agent.allowResolve)
+	select {
+	case <-agent.reconcileStarted:
+	case <-time.After(time.Second):
+		t.Fatal("mirror reconciliation did not start")
+	}
+	var internalID string
+	select {
+	case got := <-attached:
+		if got.err != nil || got.result == nil || !got.result.Changed || got.result.AgentSessionID != threadID {
+			t.Fatalf("attach returned %#v, %v", got.result, got.err)
+		}
+		internalID = got.result.InternalID
+	case <-time.After(time.Second):
+		t.Fatal("attach waited for mirror history")
+	}
+	select {
+	case got := <-stated:
+		if got.err != nil || got.result == nil || got.result.AgentSessionID != threadID || got.result.InternalID != internalID {
+			t.Fatalf("concurrent status returned %#v, %v", got.result, got.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("status waited for mirror history")
+	}
+	onDisk := NewSessionManager(filepath.Join(root, "sessions.json")).ActiveSession(sessionKey)
+	if onDisk == nil || onDisk.ID != internalID || onDisk.GetAgentSessionID() != threadID {
+		t.Fatalf("session attachment was not persisted: %#v", onDisk)
 	}
 }
 

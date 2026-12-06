@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -351,16 +352,9 @@ func (e *Engine) SessionsAttach(sessionKey, agentSessionID string) (*SessionCont
 	if active != nil && active.Busy() {
 		return nil, lifecycleError("state_conflict", "session is busy")
 	}
-	available, err := agent.ListSessions(e.ctx)
+	matched, err := resolveLifecycleSession(e.ctx, agent, agentSessionID)
 	if err != nil {
-		return nil, lifecycleError("internal_error", "list native sessions: %v", err)
-	}
-	var matched *AgentSessionInfo
-	for i := range available {
-		if available[i].ID == agentSessionID {
-			matched = &available[i]
-			break
-		}
+		return nil, err
 	}
 	if matched == nil {
 		return nil, lifecycleError("not_found", "native session %q not found in routed worktree", agentSessionID)
@@ -379,6 +373,28 @@ func (e *Engine) SessionsAttach(sessionKey, agentSessionID string) (*SessionCont
 		return nil, err
 	}
 	return &SessionControlResult{Project: e.name, Session: sessionKey, Worktree: worktree, InternalID: session.ID, AgentSessionID: matched.ID, Changed: true}, nil
+}
+
+func resolveLifecycleSession(ctx context.Context, agent Agent, sessionID string) (*AgentSessionInfo, error) {
+	if resolver, ok := agent.(AgentSessionResolver); ok {
+		matched, err := resolver.ResolveSession(ctx, sessionID)
+		if !errors.Is(err, ErrNotSupported) {
+			if err != nil {
+				return nil, lifecycleError("internal_error", "resolve native session %q: %v", sessionID, err)
+			}
+			return matched, nil
+		}
+	}
+	available, err := agent.ListSessions(ctx)
+	if err != nil {
+		return nil, lifecycleError("internal_error", "list native sessions: %v", err)
+	}
+	for i := range available {
+		if available[i].ID == sessionID {
+			return &available[i], nil
+		}
+	}
+	return nil, nil
 }
 
 func (e *Engine) waitLifecycleConversationMirrorReady(mirror *conversationMirror) error {

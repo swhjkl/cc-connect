@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -421,6 +424,12 @@ func TestAgentOpenConversationObserver_ResumesAndAnswersSharedUserInput(t *testi
 	if !clients[0].resumeExcludesTurns {
 		t.Fatal("interactive observer thread/resume excludeTurns = false, want true")
 	}
+	daemon.mu.Lock()
+	turnReads := len(daemon.turnListLimits)
+	daemon.mu.Unlock()
+	if turnReads != 0 {
+		t.Fatalf("observer read %d pages of turns before subscribing", turnReads)
+	}
 
 	daemon.sendRequestToThread(t, threadID, 73, "item/tool/requestUserInput", map[string]any{
 		"threadId": threadID,
@@ -495,6 +504,118 @@ func TestAgentOpenConversationObserver_ResumesAndAnswersSharedUserInput(t *testi
 		"threadId": threadID, "turnId": "turn-live", "itemId": "command-1", "command": "pwd",
 	})
 	daemon.assertNoResponse(t, 100*time.Millisecond)
+}
+
+func TestResolveSession_UsesOnlyExactDaemonMetadata(t *testing.T) {
+	const sessionID = "thread-exact"
+	workDir := t.TempDir()
+	codexHome := t.TempDir()
+	rolloutDir := filepath.Join(codexHome, "sessions")
+	if err := os.Mkdir(rolloutDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rollout := filepath.Join(rolloutDir, "rollout-"+sessionID+".jsonl")
+	staleMeta, err := json.Marshal(map[string]any{
+		"type": "session_meta", "payload": map[string]any{"id": sessionID, "cwd": t.TempDir()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rollout, append(staleMeta, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name        string
+		metadata    map[string]any
+		rpcErr      *rpcError
+		wantSummary string
+		wantErr     bool
+	}{
+		{name: "fresh persistent thread", metadata: map[string]any{"name": "Task name", "path": nil}, wantSummary: "Task name"},
+		{name: "unloaded migrated thread", metadata: map[string]any{
+			"path": rollout, "status": map[string]any{"type": "notLoaded"}, "preview": strings.Repeat("界", 61),
+		}, wantSummary: strings.Repeat("界", 60) + "..."},
+		{name: "different workspace", metadata: map[string]any{"cwd": t.TempDir()}},
+		{name: "archived", metadata: map[string]any{"path": filepath.Join(codexHome, "archived_sessions", "rollout-"+sessionID+".jsonl")}},
+		{name: "ephemeral", metadata: map[string]any{"ephemeral": true}},
+		{name: "subagent", metadata: map[string]any{"source": map[string]any{"subAgent": "review"}}},
+		{name: "different ID", metadata: map[string]any{"id": "thread-other"}, wantErr: true},
+		{name: "missing cwd", metadata: map[string]any{"cwd": ""}, wantErr: true},
+		{name: "invalid metadata", metadata: map[string]any{"path": 42}, wantErr: true},
+		{name: "exact ID absent", rpcErr: &rpcError{Code: -32600, Message: "thread not loaded: " + sessionID}},
+		{name: "different ID absent", rpcErr: &rpcError{Code: -32600, Message: "thread not loaded: thread-other"}, wantErr: true},
+		{name: "daemon failure", rpcErr: &rpcError{Code: -32603, Message: "store unavailable"}, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			daemon := newFakeSharedAppServerDaemon(t)
+			thread := map[string]any{"id": sessionID, "cwd": workDir, "source": "vscode"}
+			for key, value := range test.metadata {
+				thread[key] = value
+			}
+			var reads atomic.Int32
+			daemon.mu.Lock()
+			daemon.conversationReply = func(method string, raw json.RawMessage) (any, error) {
+				var params struct {
+					ThreadID     string `json:"threadId"`
+					IncludeTurns *bool  `json:"includeTurns"`
+				}
+				if err := json.Unmarshal(raw, &params); err != nil {
+					return nil, err
+				}
+				if method != "thread/read" || params.ThreadID != sessionID || params.IncludeTurns == nil || *params.IncludeTurns {
+					return nil, fmt.Errorf("unexpected request %s %s", method, raw)
+				}
+				reads.Add(1)
+				if test.rpcErr != nil {
+					return nil, test.rpcErr
+				}
+				return map[string]any{"thread": thread}, nil
+			}
+			daemon.mu.Unlock()
+			a := &Agent{
+				backend: "app_server", appServerTransport: appServerTransportDaemon,
+				appServerSocket: daemon.socketPath, workDir: workDir, codexHome: codexHome,
+			}
+			got, err := a.ResolveSession(t.Context(), sessionID)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("ResolveSession() = %#v, %v; want error %v", got, err, test.wantErr)
+			}
+			if test.wantSummary == "" {
+				if got != nil {
+					t.Fatalf("unexpected session: %#v", got)
+				}
+			} else if got == nil || got.ID != sessionID || got.Summary != test.wantSummary {
+				t.Fatalf("session = %#v, want %q / %q", got, sessionID, test.wantSummary)
+			}
+			if reads.Load() != 1 {
+				t.Fatalf("metadata reads = %d, want 1", reads.Load())
+			}
+		})
+	}
+}
+
+func TestResolveSession_DeadlineIncludesInitialization(t *testing.T) {
+	daemon := newFakeSharedAppServerDaemon(t)
+	initializeStarted := make(chan struct{})
+	daemon.mu.Lock()
+	daemon.skipInitialize = initializeStarted
+	daemon.mu.Unlock()
+	a := &Agent{
+		backend: "app_server", appServerTransport: appServerTransportDaemon,
+		appServerSocket: daemon.socketPath, workDir: t.TempDir(),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	got, err := a.ResolveSession(ctx, "thread-exact")
+	if got != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ResolveSession() = %#v, %v; want deadline exceeded", got, err)
+	}
+	select {
+	case <-initializeStarted:
+	default:
+		t.Fatal("deadline expired before initialize was requested")
+	}
 }
 
 func TestAgentOpenConversationObserver_ProgressFloodPreservesBlockingQuestionLifecycle(t *testing.T) {

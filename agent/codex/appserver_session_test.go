@@ -22,6 +22,28 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestAppServerSession_InitializeNotificationHonorsDeadline(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	session := &appServerSession{ctx: ctx, transport: appServerTransportDaemon, stdin: writer}
+	notified := make(chan error, 1)
+	go func() {
+		notified <- session.notify("initialized", nil)
+	}()
+	// Keep the pipe unread so the notification cannot finish its write.
+	select {
+	case err := <-notified:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("notify() = %v, want deadline exceeded", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("notification remained blocked after the context deadline")
+	}
+}
+
 func TestAppServerSession_ConnectsWithWebSocketFramesOverUnixSocket(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix sockets are not available on Windows")
@@ -1286,6 +1308,7 @@ type fakeSharedAppServerDaemon struct {
 	conversationTurns  map[string][]map[string]any
 	turnListLimits     []int
 	conversationReply  func(string, json.RawMessage) (any, error)
+	skipInitialize     chan struct{}
 	interrupts         chan appServerThreadIdentity
 	steers             chan fakeSharedAppServerSteer
 
@@ -1399,7 +1422,11 @@ func (c *fakeSharedAppServerClient) readLoop() {
 			if reply != nil {
 				result, err := reply(method, message["params"])
 				if err != nil {
-					if writeErr := c.writeJSON(map[string]any{"id": rawID, "error": map[string]any{"code": -32000, "message": err.Error()}}); writeErr != nil {
+					var responseErr *rpcError
+					if !errors.As(err, &responseErr) {
+						responseErr = &rpcError{Code: -32000, Message: err.Error()}
+					}
+					if writeErr := c.writeJSON(map[string]any{"id": rawID, "error": responseErr}); writeErr != nil {
 						c.daemon.reportError(writeErr)
 					}
 					continue
@@ -1412,6 +1439,13 @@ func (c *fakeSharedAppServerClient) readLoop() {
 		}
 		switch method {
 		case "initialize":
+			c.daemon.mu.Lock()
+			skip := c.daemon.skipInitialize
+			c.daemon.mu.Unlock()
+			if skip != nil {
+				close(skip)
+				continue
+			}
 			c.writeResponse(rawID, map[string]any{"protocolVersion": "2"})
 		case "thread/resume":
 			var params struct {

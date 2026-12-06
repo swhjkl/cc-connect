@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 const appServerConversationReadTimeout = 2 * time.Second
 const appServerConversationEventBuffer = 256
+const appServerSessionResolveTimeout = 5 * time.Second
 
 // SupportsConversationClientMarker reports the daemon-only marker round trip
 // used to distinguish cc-connect foreground turns from external turns.
@@ -24,9 +26,14 @@ func (a *Agent) SupportsConversationClientMarker() bool {
 }
 
 type appServerConversationThread struct {
-	ID     string `json:"id"`
-	Cwd    string `json:"cwd"`
-	Status struct {
+	ID        string          `json:"id"`
+	Cwd       string          `json:"cwd"`
+	Name      string          `json:"name"`
+	Preview   string          `json:"preview"`
+	Path      string          `json:"path"`
+	Source    json.RawMessage `json:"source"`
+	Ephemeral bool            `json:"ephemeral"`
+	Status    struct {
 		Type        string   `json:"type"`
 		ActiveFlags []string `json:"activeFlags"`
 	} `json:"status"`
@@ -58,6 +65,66 @@ type appServerTurnsListResponse struct {
 
 type appServerTurnSteerResponse struct {
 	TurnID string `json:"turnId"`
+}
+
+// ResolveSession verifies the daemon's current workspace for the exact thread.
+// A migrated thread can still have its old cwd in the rollout transcript.
+func (a *Agent) ResolveSession(ctx context.Context, sessionID string) (*core.AgentSessionInfo, error) {
+	a.mu.RLock()
+	supported := a.backend == "app_server" && a.appServerTransport == appServerTransportDaemon
+	socket, codexHome, workDir := a.appServerSocket, a.codexHome, a.workDir
+	extraEnv := append([]string(nil), a.configEnv...)
+	extraEnv = append(extraEnv, a.sessionEnv...)
+	a.mu.RUnlock()
+	if !supported {
+		return nil, core.ErrNotSupported
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, appServerSessionResolveTimeout)
+	defer cancel()
+	resolvedSocket, err := resolveAppServerSocket(socket, codexHome, extraEnv)
+	if err != nil {
+		return nil, fmt.Errorf("codex: resolve session lookup socket: %w", err)
+	}
+	// Snapshot reads share a client lock and can load turn history.
+	client, err := newAppServerConversationClientWithOptions(ctx, resolvedSocket, workDir, 1, false)
+	if err != nil {
+		return nil, err
+	}
+	defer client.Close()
+
+	thread, err := readAppServerThreadMetadata(ctx, client, sessionID)
+	if err != nil {
+		// The daemon uses the same RPC code for other invalid requests. Match
+		// the exact missing-thread message before reporting a lookup miss.
+		var rpcErr *rpcError
+		if errors.As(err, &rpcErr) && rpcErr.Code == -32600 && rpcErr.Error() == "thread not loaded: "+sessionID {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if thread.ID != sessionID {
+		return nil, fmt.Errorf("codex: thread/read returned %q for requested thread %q", thread.ID, sessionID)
+	}
+	cwd := canonicalConversationPath(thread.Cwd)
+	if cwd == "" {
+		return nil, fmt.Errorf("codex: thread/read returned an empty workspace for %q", sessionID)
+	}
+	var source map[string]json.RawMessage
+	// Top-level sources can be strings; subAgent is an object variant.
+	_ = json.Unmarshal(thread.Source, &source)
+	_, subagent := source["subAgent"]
+	if cwd != canonicalConversationPath(workDir) || subagent || thread.Ephemeral || filepath.Base(filepath.Dir(thread.Path)) == "archived_sessions" {
+		return nil, nil
+	}
+	summary := thread.Name
+	if strings.TrimSpace(summary) == "" {
+		summary = thread.Preview
+	}
+	if chars := []rune(summary); len(chars) > 60 {
+		summary = string(chars[:60]) + "..."
+	}
+	return &core.AgentSessionInfo{ID: thread.ID, Summary: summary}, nil
 }
 
 // GetConversation returns Codex's own persisted view of a thread. Shared
@@ -366,7 +433,11 @@ func (a *Agent) openConversationObserver(ctx context.Context, sessionID string, 
 	client.observerInput = interactive
 	// Validate identity and workspace on this exact connection before allowing
 	// it to relay any notification to core.
-	if _, err := readAppServerConversation(ctx, client, sessionID, workDir, 1); err != nil {
+	thread, err := readAppServerThreadMetadata(ctx, client, sessionID)
+	if err == nil {
+		err = validateConversationThread(thread, sessionID, workDir)
+	}
+	if err != nil {
 		_ = client.Close()
 		return nil, err
 	}
@@ -455,18 +526,18 @@ func newAppServerConversationClient(socketPath, workDir string) (*appServerSessi
 }
 
 func newAppServerConversationClientWithBuffer(socketPath, workDir string, eventBuffer int) (*appServerSession, error) {
-	return newAppServerConversationClientWithOptions(socketPath, workDir, eventBuffer, false)
+	return newAppServerConversationClientWithOptions(context.Background(), socketPath, workDir, eventBuffer, false)
 }
 
 func newAppServerConversationObserverClient(socketPath, workDir string, eventBuffer int) (*appServerSession, error) {
-	return newAppServerConversationClientWithOptions(socketPath, workDir, eventBuffer, true)
+	return newAppServerConversationClientWithOptions(context.Background(), socketPath, workDir, eventBuffer, true)
 }
 
-func newAppServerConversationClientWithOptions(socketPath, workDir string, eventBuffer int, observerProgress bool) (*appServerSession, error) {
+func newAppServerConversationClientWithOptions(parent context.Context, socketPath, workDir string, eventBuffer int, observerProgress bool) (*appServerSession, error) {
 	if eventBuffer < 1 {
 		eventBuffer = 1
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	s := &appServerSession{
 		transport:        appServerTransportDaemon,
 		socketPath:       strings.TrimSpace(socketPath),
@@ -516,6 +587,16 @@ func readConversationRequest(ctx context.Context, client *appServerSession, meth
 	return err
 }
 
+func readAppServerThreadMetadata(ctx context.Context, client *appServerSession, sessionID string) (appServerConversationThread, error) {
+	var resp appServerThreadReadResponse
+	if err := readConversationRequest(ctx, client, "thread/read", map[string]any{
+		"threadId": sessionID, "includeTurns": false,
+	}, &resp); err != nil {
+		return appServerConversationThread{}, fmt.Errorf("codex: read thread %q: %w", sessionID, err)
+	}
+	return resp.Thread, nil
+}
+
 func validateConversationTurns(turns []appServerConversationTurn, seen map[string]bool) error {
 	if turns == nil {
 		return fmt.Errorf("codex: missing conversation turns")
@@ -536,13 +617,11 @@ func readAppServerConversationWindow(ctx context.Context, client *appServerSessi
 		maxTurns = defaultMaxTurns
 	}
 	watermark = strings.TrimSpace(watermark)
-	var readResp appServerThreadReadResponse
-	if err := readConversationRequest(ctx, client, "thread/read", map[string]any{
-		"threadId": sessionID, "includeTurns": false,
-	}, &readResp); err != nil {
-		return nil, false, fmt.Errorf("codex: read thread %q: %w", sessionID, err)
+	thread, err := readAppServerThreadMetadata(ctx, client, sessionID)
+	if err != nil {
+		return nil, false, err
 	}
-	if err := validateConversationThread(readResp.Thread, sessionID, workDir); err != nil {
+	if err := validateConversationThread(thread, sessionID, workDir); err != nil {
 		return nil, false, err
 	}
 
@@ -563,7 +642,7 @@ func readAppServerConversationWindow(ctx context.Context, client *appServerSessi
 		if err := validateConversationThread(fullResp.Thread, sessionID, workDir); err != nil {
 			return nil, false, err
 		}
-		readResp = fullResp
+		thread = fullResp.Thread
 		turnData = fullResp.Thread.Turns
 		if err := validateConversationTurns(turnData, make(map[string]bool)); err != nil {
 			return nil, false, err
@@ -589,8 +668,8 @@ func readAppServerConversationWindow(ctx context.Context, client *appServerSessi
 	}
 	return &core.ConversationSnapshot{
 		SessionID:       sessionID,
-		ThreadState:     strings.TrimSpace(readResp.Thread.Status.Type),
-		ActiveFlags:     append([]string(nil), readResp.Thread.Status.ActiveFlags...),
+		ThreadState:     strings.TrimSpace(thread.Status.Type),
+		ActiveFlags:     append([]string(nil), thread.Status.ActiveFlags...),
 		Turns:           turns,
 		RetrievedAt:     time.Now(),
 		HistoryComplete: historyComplete,

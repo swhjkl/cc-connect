@@ -22,16 +22,18 @@ import (
 type packet struct {
 	Action    string   `json:"action"`
 	SessionID string   `json:"session_id,omitempty"`
-	Cwd       string   `json:"cwd,omitempty"`
+	Chat      string   `json:"chat,omitempty"`
+	Online    bool     `json:"online,omitempty"`
 	Event     string   `json:"event,omitempty"`
 	TurnID    string   `json:"turn_id,omitempty"`
 	Text      string   `json:"text,omitempty"`
 	Error     string   `json:"error,omitempty"`
+	Code      string   `json:"code,omitempty"`
 	Sessions  []string `json:"sessions,omitempty"`
 }
 
-// binding ties one Claude session to the chat created for it. Chat is a
-// chat-level session key; participant- or thread-scoped keys extend it.
+// binding ties one Claude session to one chat. Chat is a chat-level session
+// key; participant- or thread-scoped keys extend it.
 type binding struct {
 	Chat      string `json:"chat"`
 	SessionID string `json:"session_id"`
@@ -39,8 +41,13 @@ type binding struct {
 
 type peer struct {
 	conn net.Conn
-	cwd  string
 	mu   sync.Mutex
+}
+
+// sink feeds one session's mirror; stop ends its renderer.
+type sink struct {
+	events chan packet
+	stop   context.CancelFunc
 }
 
 func (p *peer) send(text string) error {
@@ -58,18 +65,17 @@ type Broker struct {
 	listener     *net.UnixListener
 	bindingsPath string
 	platforms    []core.Platform
-	invite       string
+	allowFrom    string
 
 	mu       sync.Mutex
 	peers    map[string]*peer
 	bindings []binding
-	creating map[string]bool // sessions whose chat is being created
-	sinks    map[string]chan packet
+	sinks    map[string]sink
 }
 
-// Listen serves Claude sessions on a private Unix socket. Each new session
-// gets its own chat on one of platforms, with invite as its member.
-func Listen(path string, platforms []core.Platform, invite string) (*Broker, error) {
+// Listen serves Claude sessions on a private Unix socket. A session is
+// mirrored to the chat attached to it, where only allowFrom may prompt it.
+func Listen(path string, platforms []core.Platform, allowFrom string) (*Broker, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("Claude Channel socket path must be absolute")
 	}
@@ -108,9 +114,8 @@ func Listen(path string, platforms []core.Platform, invite string) (*Broker, err
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Broker{
 		ctx: ctx, cancel: cancel, listener: listener, bindingsPath: bindingsPath,
-		platforms: platforms, invite: invite,
-		peers: make(map[string]*peer), bindings: bindings, sinks: make(map[string]chan packet),
-		creating: make(map[string]bool),
+		platforms: platforms, allowFrom: allowFrom,
+		peers: make(map[string]*peer), bindings: bindings, sinks: make(map[string]sink),
 	}
 	go b.accept()
 	return b, nil
@@ -149,14 +154,12 @@ func (b *Broker) Close() {
 	}
 }
 
-// Route takes over a session's chat. Commands remain available to the project
-// engine; /codex <prompt> explicitly sends text to its configured agent.
-func (b *Broker) Route(msg *core.Message, content string) (string, bool, error) {
+// Route gives a bound chat to its Claude session: the chat has one agent, and
+// it is Claude. Commands, approvals and card actions stay with the engine.
+func (b *Broker) Route(msg *core.Message, content string) (bool, error) {
 	text := strings.TrimSpace(content)
-	command, commandArgs, _ := strings.Cut(text, " ")
-	if msg.IsPermissionResponse || msg.IsCardAction || strings.HasPrefix(text, "!") ||
-		(strings.HasPrefix(text, "/") && command != "/codex") {
-		return content, false, nil
+	if msg.IsPermissionResponse || msg.IsCardAction || strings.HasPrefix(text, "!") || strings.HasPrefix(text, "/") {
+		return false, nil
 	}
 	b.mu.Lock()
 	var target *peer
@@ -170,28 +173,25 @@ func (b *Broker) Route(msg *core.Message, content string) (string, bool, error) 
 	}
 	b.mu.Unlock()
 	if sessionID == "" {
-		return content, false, nil
+		return false, nil
 	}
-	if command == "/codex" {
-		return strings.TrimSpace(commandArgs), commandArgs == "", nil
-	}
-	if msg.UserID != b.invite {
+	if msg.UserID != b.allowFrom {
 		slog.Warn("Claude Channel ignored a message from another chat member", "user", msg.UserID)
-		return "", true, nil
+		return true, nil
 	}
 	if len(msg.Images) > 0 || len(msg.Files) > 0 || msg.Audio != nil || msg.Location != nil {
-		return "", true, core.ErrInboundRouteTextOnly
+		return true, core.ErrInboundRouteTextOnly
 	}
 	if strings.TrimSpace(msg.ExtraContent) != "" {
 		text = strings.TrimSpace(msg.ExtraContent + "\n" + text)
 	}
 	if text == "" {
-		return "", true, nil
+		return true, nil
 	}
 	if target == nil {
-		return "", true, &core.InboundRouteOfflineError{ResumeCommand: "claude-connect --resume " + sessionID}
+		return true, &core.InboundRouteOfflineError{ResumeCommand: "claude-connect --resume " + sessionID}
 	}
-	return "", true, target.send(text)
+	return true, target.send(text)
 }
 
 func (b *Broker) accept() {
@@ -227,14 +227,9 @@ func (b *Broker) handle(conn *net.UnixConn) {
 		b.mu.Unlock()
 		slices.Sort(reply.Sessions)
 	case "event":
-		// The chat appears with the session's first prompt, so a Claude that
-		// is opened and closed unused leaves nothing behind.
-		if request.Event == "UserPromptSubmit" {
-			if err := b.ensureChat(request.SessionID); err != nil {
-				slog.Error("Claude Channel could not create a chat for the session", "session", request.SessionID, "error", err)
-			}
-		}
 		b.mirror(request)
+	case "attach", "detach", "status":
+		reply = b.control(request)
 	default:
 		reply = packet{Action: "error", Error: "unknown Claude Channel request"}
 	}
@@ -255,7 +250,7 @@ func (b *Broker) register(conn *net.UnixConn, decoder *json.Decoder, request pac
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
-	p := &peer{conn: conn, cwd: request.Cwd}
+	p := &peer{conn: conn}
 	p.mu.Lock()
 	b.mu.Lock()
 	if b.ctx.Err() != nil || b.peers[id] != nil {
@@ -282,47 +277,71 @@ func (b *Broker) register(conn *net.UnixConn, decoder *json.Decoder, request pac
 	_ = decoder.Decode(&unexpected)
 }
 
-// ensureChat creates and binds a chat for a connected session that has none.
-// Resumed sessions keep the chat already saved for their ID.
-func (b *Broker) ensureChat(id string) error {
-	b.mu.Lock()
-	p := b.peers[id]
-	bound := slices.ContainsFunc(b.bindings, func(existing binding) bool { return existing.SessionID == id })
-	if p == nil || bound || b.creating[id] {
-		b.mu.Unlock()
-		return nil
+// control attaches a chat to a Claude session, detaches it, or reports the
+// binding selected by request.Chat and/or request.SessionID. The reply
+// carries the resulting binding. A session need not be connected to be
+// attached; the binding takes effect once it is.
+func (b *Broker) control(request packet) packet {
+	fail := func(code, message string) packet {
+		return packet{Action: "error", Code: code, Error: message}
 	}
-	b.creating[id] = true
-	b.mu.Unlock()
-	defer func() {
-		b.mu.Lock()
-		delete(b.creating, id)
-		b.mu.Unlock()
-	}()
-	cwd := p.cwd
-	var creator core.ChatCreator
-	for _, p := range b.platforms {
-		if c, ok := p.(interface {
-			core.ChatCreator
-			core.ReplyContextReconstructor
-		}); ok {
-			creator = c
-			break
-		}
+	chat, id := request.Chat, request.SessionID
+	if id != "" && !validID(id) {
+		return fail("invalid_argument", "invalid Claude session ID")
 	}
-	if creator == nil {
-		return fmt.Errorf("project has no platform that can create chats")
+	if chat == "" && id == "" || request.Action == "attach" && (chat == "" || id == "") {
+		return fail("invalid_argument", "a chat session key and a Claude session ID are required")
 	}
-	ctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
-	defer cancel()
-	chat, err := creator.CreateChat(ctx, filepath.Base(cwd)+" · "+id[:8], []string{b.invite})
-	if err != nil {
-		return err
-	}
-
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	next := append(slices.Clone(b.bindings), binding{Chat: chat, SessionID: id})
+	byChat, byID := -1, -1
+	for i, existing := range b.bindings {
+		if chat != "" && existing.Chat == chat {
+			byChat = i
+		}
+		if id != "" && existing.SessionID == id {
+			byID = i
+		}
+	}
+	// Given both, they must name the same binding (or, to attach, none):
+	// an existing binding is never replaced or removed through the other key.
+	if chat != "" && id != "" && byChat != byID {
+		return fail("state_conflict", "the chat or the Claude session is bound elsewhere")
+	}
+	found := max(byChat, byID)
+	switch {
+	case request.Action == "attach" && found < 0:
+		if _, err := b.platformFor(chat); err != nil {
+			return fail("invalid_argument", err.Error())
+		}
+		if err := b.saveBindings(append(slices.Clone(b.bindings), binding{Chat: chat, SessionID: id})); err != nil {
+			return fail("internal", err.Error())
+		}
+	case request.Action == "detach" && found >= 0:
+		id = b.bindings[found].SessionID
+		if err := b.saveBindings(slices.Delete(slices.Clone(b.bindings), found, found+1)); err != nil {
+			return fail("internal", err.Error())
+		}
+		// A later attach must not keep mirroring into the old chat.
+		if old, ok := b.sinks[id]; ok {
+			old.stop()
+			delete(b.sinks, id)
+		}
+		chat = ""
+	case found >= 0:
+		chat, id = b.bindings[found].Chat, b.bindings[found].SessionID
+	case request.Action != "attach":
+		chat = ""
+	}
+	reply := packet{Action: "ok", Chat: chat, Online: b.peers[id] != nil}
+	if chat != "" {
+		reply.SessionID = id
+	}
+	return reply
+}
+
+// saveBindings persists next and makes it current. The caller holds b.mu.
+func (b *Broker) saveBindings(next []binding) error {
 	data, err := json.Marshal(next)
 	if err != nil {
 		return err
@@ -359,7 +378,7 @@ func (b *Broker) mirror(event packet) {
 		if binding.SessionID != event.SessionID {
 			continue
 		}
-		events := b.sinks[event.SessionID]
+		events := b.sinks[event.SessionID].events
 		if events == nil {
 			reconstructor, err := b.platformFor(binding.Chat)
 			if err != nil {
@@ -372,8 +391,9 @@ func (b *Broker) mirror(event packet) {
 				return
 			}
 			events = make(chan packet, 128)
-			b.sinks[event.SessionID] = events
-			go renderMirror(b.ctx, reconstructor, replyCtx, events)
+			ctx, stop := context.WithCancel(b.ctx)
+			b.sinks[event.SessionID] = sink{events, stop}
+			go renderMirror(ctx, reconstructor, replyCtx, events)
 		}
 		select {
 		case events <- event:

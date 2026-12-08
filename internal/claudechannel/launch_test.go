@@ -43,7 +43,7 @@ func TestLaunchReplacesLauncherProcess(t *testing.T) {
 	}
 	bin := t.TempDir()
 	pidFile := filepath.Join(bin, "pid")
-	script := "#!/bin/sh\necho $$ > \"$CC_CLAUDE_PID_FILE\"\nexit 7\n"
+	script := "#!/bin/sh\necho $$ \"$" + SessionEnv + "\" \"$2\" \"$CLAUDE_CODE_DISABLE_AGENT_VIEW\" > \"$CC_CLAUDE_PID_FILE\"\nexit 7\n"
 	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +51,7 @@ func TestLaunchReplacesLauncherProcess(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestLaunchReplacesLauncherProcess$")
 	cmd.Env = append(os.Environ(),
 		"CC_CLAUDE_LAUNCH_HELPER=1",
+		SessionEnv+"=inherited-from-an-outer-session",
 		"CC_CLAUDE_SOCKET="+shortSocket(t),
 		"CC_CLAUDE_PID_FILE="+pidFile,
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -64,7 +65,18 @@ func TestLaunchReplacesLauncherProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pid, _ := strconv.Atoi(strings.TrimSpace(string(data))); pid != cmd.Process.Pid {
+	fields := strings.Fields(string(data))
+	if len(fields) != 4 {
+		t.Fatalf("Claude saw %q, want its pid, the session environment, --session-id value and agent view switch", data)
+	}
+	if pid, _ := strconv.Atoi(fields[0]); pid != cmd.Process.Pid {
 		t.Fatalf("Claude ran as pid %d, want launcher pid %d", pid, cmd.Process.Pid)
+	}
+	if !validID(fields[1]) || fields[1] != fields[2] {
+		t.Fatalf("session sees ID %q, but Claude was started as %q", fields[1], fields[2])
+	}
+	// A session moved to the background would stop hearing its chat.
+	if fields[3] != "1" {
+		t.Fatalf("agent view switch = %q, want it disabled", fields[3])
 	}
 }

@@ -3688,24 +3688,22 @@ func TestCUJ_H4_FeishuTopicsKeepWorkspaceBindingsIsolated(t *testing.T) {
 	}
 }
 
-func TestCUJ_H5_LinkedAndProjectSessionsShareChat(t *testing.T) {
+func TestCUJ_H5_LinkedSessionTakesItsMessages(t *testing.T) {
 	env := newCUJEnv(t)
 	t.Cleanup(func() { _ = env.engine.Stop() })
-	env.engine.SetInboundRoute(func(msg *Message, content string) (string, bool, error) {
+	env.engine.SetInboundRoute(func(msg *Message, content string) (bool, error) {
 		switch content {
 		case "native hello":
 			_ = env.plat.Reply(context.Background(), msg.ReplyCtx, "linked session echoed hello")
-			return "", true, nil
-		case "/codex project prompt":
-			return "project prompt", false, nil
+			return true, nil
 		case "native offline":
-			return "", true, errors.New("link offline")
+			return true, errors.New("link offline")
 		case "native resumable":
-			return "", true, &InboundRouteOfflineError{ResumeCommand: "resume-me"}
+			return true, &InboundRouteOfflineError{ResumeCommand: "resume-me"}
 		case "native attachment":
-			return "", true, ErrInboundRouteTextOnly
+			return true, ErrInboundRouteTextOnly
 		default:
-			return content, false, nil
+			return false, nil
 		}
 	})
 
@@ -3715,7 +3713,7 @@ func TestCUJ_H5_LinkedAndProjectSessionsShareChat(t *testing.T) {
 	}
 
 	env.agent.setNextSessionEvents([]Event{{Type: EventResult, Content: "project agent replied", Done: true}}, 0)
-	env.userSends("erin", "/codex project prompt")
+	env.userSends("erin", "project prompt")
 	env.waitFor("project agent response", 2*time.Second, func() bool {
 		return env.sentContains("project agent replied")
 	})

@@ -3507,7 +3507,7 @@ func TestValidateTrackConfig_RejectsUnknownPolicy(t *testing.T) {
 func TestSaveClaudeChannel_KeepsCommentsAndUpdatesInPlace(t *testing.T) {
 	writeTestConfig(t, "# keep this comment\n"+baseConfigTOML)
 
-	want := ClaudeChannelConfig{Socket: "/tmp/first.sock", Project: "demo", Invite: "ou_owner"}
+	want := ClaudeChannelConfig{Socket: "/tmp/first.sock", Project: "demo", AllowFrom: "ou_owner"}
 	if err := SaveClaudeChannel(want); err != nil {
 		t.Fatalf("SaveClaudeChannel() error: %v", err)
 	}
@@ -3524,7 +3524,7 @@ func TestSaveClaudeChannel_KeepsCommentsAndUpdatesInPlace(t *testing.T) {
 		t.Fatalf("config no longer loads: %v", err)
 	}
 	raw, _ := os.ReadFile(ConfigPath)
-	block := "[claude_channel]\nsocket = \"/tmp/second.sock\"\nproject = \"demo\"\ninvite = \"ou_owner\"\n\n[[projects]]"
+	block := "[claude_channel]\nsocket = \"/tmp/second.sock\"\nproject = \"demo\"\nallow_from = \"ou_owner\"\n\n[[projects]]"
 	if !strings.Contains(string(raw), "# keep this comment") || !strings.Contains(string(raw), block) {
 		t.Fatalf("config was not patched in place:\n%s", raw)
 	}

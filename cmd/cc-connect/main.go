@@ -1039,9 +1039,9 @@ func main() {
 	// A Claude Channel failure only disables that feature.
 	var nativeClaude *claudechannel.Broker
 	if cc := cfg.ClaudeChannel; cc.Socket != "" {
-		if claudeEngine == nil || cc.Invite == "" {
+		if claudeEngine == nil || cc.AllowFrom == "" {
 			slog.Error("Claude Channel disabled: run `cc-connect claude-channel setup`")
-		} else if broker, err := claudechannel.Listen(cc.Socket, claudePlatforms, cc.Invite); err != nil {
+		} else if broker, err := claudechannel.Listen(cc.Socket, claudePlatforms, cc.AllowFrom); err != nil {
 			slog.Error("Claude Channel disabled", "error", err)
 		} else {
 			nativeClaude = broker

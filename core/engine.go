@@ -372,7 +372,7 @@ type Engine struct {
 	injectSender          bool
 	attachmentSendEnabled bool
 	startedAt             time.Time
-	inboundRoute          func(*Message, string) (string, bool, error)
+	inboundRoute          func(*Message, string) (bool, error)
 
 	providerSaveFunc        func(providerName string) error
 	providerAddSaveFunc     func(p ProviderConfig) error
@@ -1487,8 +1487,9 @@ func (e *Engine) SetProjectStateStore(store *ProjectStateStore) {
 	e.projectState = store
 }
 
-// SetInboundRoute installs an optional route before the default agent. Set it before Start.
-func (e *Engine) SetInboundRoute(route func(*Message, string) (string, bool, error)) {
+// SetInboundRoute installs an optional route that may take a message instead
+// of the default agent by reporting it handled. Set it before Start.
+func (e *Engine) SetInboundRoute(route func(*Message, string) (bool, error)) {
 	e.inboundRoute = route
 }
 
@@ -3021,7 +3022,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		return
 	}
 	if e.inboundRoute != nil {
-		routed, handled, err := e.inboundRoute(msg, content)
+		handled, err := e.inboundRoute(msg, content)
 		if err != nil {
 			slog.Warn("inbound route could not reach its session", "error", err)
 			var offline *InboundRouteOfflineError
@@ -3035,10 +3036,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			}
 			return
 		}
-		if handled || routed != content && e.rejectBannedMessage(p, msg, routed) {
+		if handled {
 			return
 		}
-		content = routed
 	}
 	directContent := content
 	msg.Content = content

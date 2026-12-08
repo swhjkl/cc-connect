@@ -1,14 +1,16 @@
-# Optional: give each native Claude CLI session its own Lark/Feishu group.
-# Run `cc-connect claude-channel setup` once; it checks that the bot can create
-# groups, writes this table and installs the `claude-connect` launcher.
-# Then restart cc-connect and run `claude-connect` in any directory
-# (`claude-connect --resume <Claude UUID>` returns to the session's group).
-# In that group plain text goes to Claude and /codex <message> goes to the
+# Optional: mirror native Claude CLI sessions into Lark/Feishu groups.
+# Run `cc-connect claude-channel setup` once; it writes this table and installs
+# the `claude-connect` launcher. Then restart cc-connect and run
+# `claude-connect` in any directory (`claude-connect --resume <Claude UUID>`
+# reopens a session). A session is mirrored once an existing group is bound:
+#   cc-connect claude-channel attach --session feishu:<chat_id> --agent-session-id <Claude UUID>
+# (`status` and `detach` take the same selectors; all three print JSON.)
+# A bound group has one agent: its plain text goes to Claude, not to the
 # project's configured agent. The platform needs group_reply_all = true.
 # [claude_channel]
 # socket = "/home/you/.cc-connect/claude-channel/claude.sock"  # private (0700) directory
-# project = "my-project"   # project whose Lark/Feishu bot creates the groups
-# invite = "ou_xxx"        # your open_id (send /whoami to the bot)
+# project = "my-project"   # project whose Lark/Feishu bot is in the groups
+# allow_from = "ou_xxx"    # the one account that may prompt Claude (send /whoami to the bot)
 
 # cc-connect configuration
 # cc-connect 配置文件

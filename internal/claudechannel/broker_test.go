@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,22 +16,7 @@ import (
 
 type testDelivery struct{ chat, text string }
 
-type testChat struct {
-	key, name string
-	members   []string
-}
-
-type testPlatform struct {
-	deliveries chan testDelivery
-	created    chan testChat
-	chats      *atomic.Int32
-}
-
-func (p testPlatform) CreateChat(_ context.Context, name string, members []string) (string, error) {
-	chat := testChat{key: fmt.Sprintf("chat:%d", p.chats.Add(1)), name: name, members: members}
-	p.created <- chat
-	return chat.key, nil
-}
+type testPlatform struct{ deliveries chan testDelivery }
 
 func (testPlatform) Name() string                    { return "chat" }
 func (testPlatform) Start(core.MessageHandler) error { return nil }
@@ -86,9 +70,27 @@ func awaitValue[T comparable](t *testing.T, values <-chan T, want T) {
 	}
 }
 
-func TestBrokerGivesEachClaudeSessionItsOwnChat(t *testing.T) {
+func control(t *testing.T, socket, action, chat, id string) Binding {
+	t.Helper()
+	got, err := Control(socket, action, chat, id)
+	if err != nil {
+		t.Fatalf("%s %q %q: %v", action, chat, id, err)
+	}
+	return got
+}
+
+func refused(t *testing.T, socket, action, chat, id, code string) {
+	t.Helper()
+	_, err := Control(socket, action, chat, id)
+	var refusal *ControlError
+	if !errors.As(err, &refusal) || refusal.Code != code {
+		t.Fatalf("%s %q %q: %v, want %s", action, chat, id, err, code)
+	}
+}
+
+func TestBrokerBindsAttachedChatsToClaudeSessions(t *testing.T) {
 	socket := shortSocket(t)
-	platform := testPlatform{deliveries: make(chan testDelivery, 4), created: make(chan testChat, 4), chats: new(atomic.Int32)}
+	platform := testPlatform{deliveries: make(chan testDelivery, 4)}
 	start := func() *Broker {
 		t.Helper()
 		broker, err := Listen(socket, []core.Platform{platform}, "owner")
@@ -114,39 +116,40 @@ func TestBrokerGivesEachClaudeSessionItsOwnChat(t *testing.T) {
 		})
 	}
 	awaitSessions(t, socket, 2)
-	if got := platform.chats.Load(); got != 0 {
-		t.Fatalf("opening Claude created %d chats before any prompt", got)
+	chats := map[string]string{first: "chat:1", second: "chat:2"}
+	// An unattached session stays usable but is neither routed nor mirrored.
+	if got := control(t, socket, "status", "", first); got != (Binding{Online: true}) {
+		t.Fatalf("unattached session status = %+v", got)
 	}
-	for _, id := range []string{first, second} {
-		prompt := fmt.Sprintf(`{"hook_event_name":"UserPromptSubmit","session_id":%q}`, id)
-		if err := Hook(socket, id, strings.NewReader(prompt)); err != nil {
-			t.Fatal(err)
+	if handled, err := broker.Route(&core.Message{SessionKey: "chat:1:owner", UserID: "owner"}, "plain"); err != nil || handled {
+		t.Fatalf("unattached chat changed project delivery: %t, %v", handled, err)
+	}
+	for id, chat := range chats {
+		want := Binding{Session: chat, AgentSessionID: id, Online: true}
+		if got := control(t, socket, "attach", chat, id); got != want {
+			t.Fatalf("attach = %+v, want %+v", got, want)
+		}
+		// Attaching again is a no-op that reports the same binding.
+		if got := control(t, socket, "attach", chat, id); got != want {
+			t.Fatalf("repeated attach = %+v, want %+v", got, want)
+		}
+		if got := control(t, socket, "status", chat, ""); got != want {
+			t.Fatalf("status = %+v, want %+v", got, want)
 		}
 	}
-	chats := make(map[string]string)
-	for range 2 {
-		select {
-		case chat := <-platform.created:
-			if len(chat.members) != 1 || chat.members[0] != "owner" {
-				t.Fatalf("chat members = %v, want the configured account", chat.members)
-			}
-			for _, id := range []string{first, second} {
-				if strings.HasSuffix(chat.name, id[:8]) {
-					chats[id] = chat.key
-				}
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("missing chat after a session's first prompt")
-		}
-	}
-	if len(chats) != 2 {
-		t.Fatalf("chat names do not identify sessions: %v", chats)
-	}
+	// Neither side of an existing binding is replaced.
+	refused(t, socket, "attach", chats[first], second, "state_conflict")
+	refused(t, socket, "attach", chats[first], uuid.NewString(), "state_conflict")
+	refused(t, socket, "attach", "chat:3", first, "state_conflict")
+	refused(t, socket, "detach", chats[first], second, "state_conflict")
+	refused(t, socket, "attach", "elsewhere:1", uuid.NewString(), "invalid_argument")
+	refused(t, socket, "attach", "chat:3", "not-a-session", "invalid_argument")
+	refused(t, socket, "status", "", "", "invalid_argument")
 	relay := func(b *Broker, id, user, text string) {
 		t.Helper()
 		// Platforms scope group session keys by participant.
 		msg := &core.Message{SessionKey: chats[id] + ":" + user, UserID: user}
-		if _, handled, err := b.Route(msg, text); err != nil || !handled {
+		if handled, err := b.Route(msg, text); err != nil || !handled {
 			t.Fatalf("Claude chat not handled: %v", err)
 		}
 	}
@@ -170,33 +173,52 @@ func TestBrokerGivesEachClaudeSessionItsOwnChat(t *testing.T) {
 	awaitSessions(t, socket, 2)
 	relay(broker, first, "owner", "after restart")
 	awaitValue(t, firstInbox, "after restart")
-	if got := platform.chats.Load(); got != 2 {
-		t.Fatalf("resumed sessions created chats again: %d", got)
-	}
 
 	owner := &core.Message{SessionKey: chats[first] + ":owner", UserID: "owner"}
-	if got, handled, err := broker.Route(owner, "/codex keep existing project"); err != nil || handled || got != "keep existing project" {
-		t.Fatalf("unexpected existing agent route: %q, %t, %v", got, handled, err)
+	if handled, err := broker.Route(owner, "/status"); err != nil || handled {
+		t.Fatalf("engine command was intercepted: %t, %v", handled, err)
 	}
 	approval := &core.Message{SessionKey: owner.SessionKey, UserID: "owner", IsPermissionResponse: true}
-	if got, handled, err := broker.Route(approval, "allow"); err != nil || handled || got != "allow" {
-		t.Fatalf("existing agent approval could be intercepted: %q, %t, %v", got, handled, err)
+	if handled, err := broker.Route(approval, "allow"); err != nil || handled {
+		t.Fatalf("approval was intercepted: %t, %v", handled, err)
 	}
 	image := &core.Message{SessionKey: owner.SessionKey, UserID: "owner", Images: []core.ImageAttachment{{}}}
-	if _, _, err := broker.Route(image, ""); !errors.Is(err, core.ErrInboundRouteTextOnly) {
+	if _, err := broker.Route(image, ""); !errors.Is(err, core.ErrInboundRouteTextOnly) {
 		t.Fatalf("attachment error = %v, want text-only", err)
 	}
-	if got, handled, err := broker.Route(&core.Message{SessionKey: "chat:other:owner", UserID: "owner"}, "plain"); err != nil || handled || got != "plain" {
-		t.Fatalf("unrelated chat changed project delivery: %q, %t, %v", got, handled, err)
+	if handled, err := broker.Route(&core.Message{SessionKey: "chat:other:owner", UserID: "owner"}, "plain"); err != nil || handled {
+		t.Fatalf("unrelated chat changed project delivery: %t, %v", handled, err)
 	}
 
 	stopSecond()
 	awaitSessions(t, socket, 1)
 	var offline *core.InboundRouteOfflineError
-	_, handled, err := broker.Route(&core.Message{SessionKey: chats[second], UserID: "owner"}, "anyone there")
+	handled, err := broker.Route(&core.Message{SessionKey: chats[second], UserID: "owner"}, "anyone there")
 	if !handled || !errors.As(err, &offline) || !strings.HasSuffix(offline.ResumeCommand, "--resume "+second) {
 		t.Fatalf("offline session: handled=%t err=%v", handled, err)
 	}
+
+	// A chat can be attached before its session connects, and moving a
+	// session to another chat moves its mirror too.
+	third := uuid.NewString()
+	if got := control(t, socket, "attach", "chat:3", third); got != (Binding{Session: "chat:3", AgentSessionID: third}) {
+		t.Fatalf("offline attach = %+v", got)
+	}
+	if got := control(t, socket, "detach", "", first); got != (Binding{Online: true}) {
+		t.Fatalf("detach = %+v", got)
+	}
+	if got := control(t, socket, "detach", "", first); got != (Binding{Online: true}) {
+		t.Fatalf("repeated detach = %+v", got)
+	}
+	if handled, err := broker.Route(owner, "plain"); err != nil || handled {
+		t.Fatalf("detached chat still routed to Claude: %t, %v", handled, err)
+	}
+	control(t, socket, "attach", "chat:4", first)
+	stop := fmt.Sprintf(`{"hook_event_name":"Stop","session_id":%q,"last_assistant_message":"moved"}`, first)
+	if err := Hook(socket, first, strings.NewReader(stop)); err != nil {
+		t.Fatal(err)
+	}
+	awaitValue(t, platform.deliveries, testDelivery{chat: "chat:4", text: "moved"})
 }
 
 func TestMirrorUsesStopTextOverLateDisplayBatch(t *testing.T) {

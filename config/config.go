@@ -83,12 +83,12 @@ var configMu sync.Mutex
 // ConfigPath stores the path to the config file for saving
 var ConfigPath string
 
-// ClaudeChannelConfig bridges native Claude CLI sessions to dedicated chats.
-// It is written by `cc-connect claude-channel setup`.
+// ClaudeChannelConfig bridges native Claude CLI sessions to the chats attached
+// to them. It is written by `cc-connect claude-channel setup`.
 type ClaudeChannelConfig struct {
-	Socket  string `toml:"socket,omitempty"`  // absolute Unix socket path
-	Project string `toml:"project,omitempty"` // project whose platform hosts the chats
-	Invite  string `toml:"invite,omitempty"`  // platform user ID added to each chat
+	Socket    string `toml:"socket,omitempty"`     // absolute Unix socket path
+	Project   string `toml:"project,omitempty"`    // project whose platform hosts the chats
+	AllowFrom string `toml:"allow_from,omitempty"` // the one platform user ID that may prompt Claude
 }
 
 type Config struct {
@@ -3090,7 +3090,7 @@ func patchTopLevelField(key, value string) error {
 func SaveClaudeChannel(c ClaudeChannelConfig) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	for _, field := range [][2]string{{"socket", c.Socket}, {"project", c.Project}, {"invite", c.Invite}} {
+	for _, field := range [][2]string{{"socket", c.Socket}, {"project", c.Project}, {"allow_from", c.AllowFrom}} {
 		if err := patchSectionField("claude_channel", field[0], quoteTomlString(field[1])); err != nil {
 			return err
 		}

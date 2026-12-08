@@ -10,9 +10,10 @@ import (
 
 	"github.com/chenhg5/cc-connect/config"
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/chenhg5/cc-connect/internal/claudechannel"
 )
 
-type setupChatPlatform struct{ members *[]string }
+type setupChatPlatform struct{}
 
 func (setupChatPlatform) Name() string                                { return "setupchat" }
 func (setupChatPlatform) Start(core.MessageHandler) error             { return nil }
@@ -20,15 +21,10 @@ func (setupChatPlatform) Stop() error                                 { return n
 func (setupChatPlatform) Reply(context.Context, any, string) error    { return nil }
 func (setupChatPlatform) Send(context.Context, any, string) error     { return nil }
 func (setupChatPlatform) ReconstructReplyCtx(key string) (any, error) { return key, nil }
-func (p setupChatPlatform) CreateChat(_ context.Context, _ string, members []string) (string, error) {
-	*p.members = members
-	return "setupchat:1", nil
-}
 
 func TestSetupClaudeChannelSavesConfigAndInstallsLauncher(t *testing.T) {
-	var invited []string
 	core.RegisterPlatform("setupchat", func(map[string]any) (core.Platform, error) {
-		return setupChatPlatform{members: &invited}, nil
+		return setupChatPlatform{}, nil
 	})
 	// t.TempDir is too long for a Unix socket path on macOS.
 	dir, err := os.MkdirTemp("", "ccs-")
@@ -67,15 +63,12 @@ group_reply_all = true
 	if err := setupClaudeChannel(cfg, configPath, binDir, strings.NewReader("\n"), &out); err != nil {
 		t.Fatalf("setup: %v\n%s", err, out.String())
 	}
-	if len(invited) != 1 || invited[0] != "ou_owner" {
-		t.Fatalf("setup check invited %v", invited)
-	}
 	saved, err := config.Load(configPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := config.ClaudeChannelConfig{
-		Socket: filepath.Join(dir, "claude-channel", "claude.sock"), Project: "demo", Invite: "ou_owner",
+		Socket: filepath.Join(dir, "claude-channel", "claude.sock"), Project: "demo", AllowFrom: "ou_owner",
 	}
 	if saved.ClaudeChannel != want {
 		t.Fatalf("saved %+v, want %+v", saved.ClaudeChannel, want)
@@ -99,5 +92,46 @@ group_reply_all = true
 	}
 	if kept, _ := os.ReadFile(launcher); !strings.Contains(string(kept), "echo mine") || !strings.Contains(out.String(), "Kept the existing") {
 		t.Fatalf("existing launcher was replaced or not reported:\n%s", out.String())
+	}
+}
+
+func TestControlClaudeChannelPrintsVerifiableJSON(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ccc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "s")
+	run := func(action string, args ...string) (int, string) {
+		var out bytes.Buffer
+		return controlClaudeChannel(socket, action, args, &out), out.String()
+	}
+	if code, out := run("status", "--session", "setupchat:1"); code != 5 || !strings.Contains(out, `"code":"unavailable"`) {
+		t.Fatalf("without a service: exit %d, %s", code, out)
+	}
+	broker, err := claudechannel.Listen(socket, []core.Platform{setupChatPlatform{}}, "ou_owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(broker.Close)
+	const first, second = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	bound := `{"data":{"session":"setupchat:1","agent_session_id":"` + first + `","online":false},"ok":true,"schema_version":1}` + "\n"
+	if code, out := run("attach", "--session", "setupchat:1", "--agent-session-id", first); code != 0 || out != bound {
+		t.Fatalf("attach: exit %d, %s", code, out)
+	}
+	if code, out := run("status", "--agent-session-id", first); code != 0 || out != bound {
+		t.Fatalf("status: exit %d, %s", code, out)
+	}
+	if code, out := run("attach", "--session", "setupchat:1", "--agent-session-id", second); code != 4 || !strings.Contains(out, `"code":"state_conflict"`) {
+		t.Fatalf("conflicting attach: exit %d, %s", code, out)
+	}
+	if code, out := run("attach", "--session", "setupchat:1"); code != 2 || !strings.Contains(out, `"code":"invalid_argument"`) {
+		t.Fatalf("incomplete attach: exit %d, %s", code, out)
+	}
+	if code, out := run("detach", "--bogus", "x"); code != 2 || !strings.Contains(out, `"ok":false`) {
+		t.Fatalf("unknown flag: exit %d, %s", code, out)
+	}
+	if code, out := run("detach", "--session", "setupchat:1"); code != 0 || !strings.Contains(out, `"session":""`) {
+		t.Fatalf("detach: exit %d, %s", code, out)
 	}
 }

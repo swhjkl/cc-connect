@@ -52,6 +52,41 @@ func List(socket string) ([]string, error) {
 	return reply.Sessions, nil
 }
 
+// Binding is the state reported by Control: the chat session key bound to a
+// Claude session, both empty when there is none. Online tells whether the
+// session (the bound one, else the one asked about) is connected.
+type Binding struct {
+	Session        string `json:"session"`
+	AgentSessionID string `json:"agent_session_id"`
+	Online         bool   `json:"online"`
+}
+
+// ControlError is a request the broker refused. Code is invalid_argument,
+// state_conflict or internal.
+type ControlError struct{ Code, Message string }
+
+func (e *ControlError) Error() string { return e.Message }
+
+// Control runs attach, detach or status on the binding selected by the chat
+// session key and/or Claude session ID, and returns the resulting binding.
+func Control(socket, action, chat, id string) (Binding, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	conn, decoder, err := request(ctx, socket, packet{Action: action, Chat: chat, SessionID: id})
+	if err != nil {
+		return Binding{}, err
+	}
+	defer conn.Close()
+	var reply packet
+	if err := decoder.Decode(&reply); err != nil {
+		return Binding{}, err
+	}
+	if reply.Action != "ok" {
+		return Binding{}, &ControlError{Code: reply.Code, Message: reply.Error}
+	}
+	return Binding{Session: reply.Chat, AgentSessionID: reply.SessionID, Online: reply.Online}, nil
+}
+
 func Hook(socket, id string, input io.Reader) error {
 	var event struct {
 		Name       string `json:"hook_event_name"`
@@ -151,8 +186,7 @@ func receivePrompts(ctx context.Context, socket, id string, emit func(map[string
 func receiveConnected(ctx context.Context, socket, id string, emit func(map[string]any) error) error {
 	connectCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	cwd, _ := os.Getwd()
-	conn, decoder, err := request(connectCtx, socket, packet{Action: "register", SessionID: id, Cwd: cwd})
+	conn, decoder, err := request(connectCtx, socket, packet{Action: "register", SessionID: id})
 	if err != nil {
 		return err
 	}
@@ -183,6 +217,11 @@ func receiveConnected(ctx context.Context, socket, id string, emit func(map[stri
 		}
 	}
 }
+
+// Launch replaces this process with a Claude session connected to the broker.
+// SessionEnv names the environment variable that tells a launched session its
+// own ID, so it can attach a chat to itself.
+const SessionEnv = "CC_CONNECT_CLAUDE_SESSION_ID"
 
 func Launch(socket, resume string, extraArgs []string) error {
 	if runtime.GOOS == "windows" {
@@ -238,6 +277,16 @@ func Launch(socket, resume string, extraArgs []string) error {
 	// Replace this process so terminal signals such as Ctrl+C reach Claude
 	// alone and Claude's exit status becomes the launcher's.
 	argv := append([]string{claude}, append(args, extraArgs...)...)
+	// Setenv replaces a value inherited from an enclosing launcher session.
+	if err := os.Setenv(SessionEnv, id); err != nil {
+		return err
+	}
+	// Claude moves a session to the background by forking it under a new ID,
+	// and a background session loads no development channel: it would keep
+	// mirroring but never hear the chat. Keep the session in this terminal.
+	if err := os.Setenv("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1"); err != nil {
+		return err
+	}
 	if err := syscall.Exec(claude, argv, os.Environ()); err != nil {
 		return fmt.Errorf("run Claude Channel session: %w", err)
 	}

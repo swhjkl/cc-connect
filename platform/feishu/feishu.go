@@ -4005,30 +4005,6 @@ func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 	return rc, nil
 }
 
-// CreateChat creates a group owned by the bot and invites the given open_ids.
-// Members may rename it; the chat ID in the returned key stays stable.
-func (p *Platform) CreateChat(ctx context.Context, name string, memberIDs []string) (string, error) {
-	if p.client == nil {
-		return "", fmt.Errorf("%s: client not initialized", p.tag())
-	}
-	req := larkim.NewCreateChatReqBuilder().
-		UserIdType(larkim.UserIdTypeOpenId).
-		Body(larkim.NewCreateChatReqBodyBuilder().Name(name).UserIdList(memberIDs).
-			EditPermission("all_members").Build()).
-		Build()
-	resp, err := p.client.Im.Chat.Create(ctx, req)
-	if err != nil {
-		return "", fmt.Errorf("%s: create chat: %w", p.tag(), err)
-	}
-	if !resp.Success() {
-		return "", fmt.Errorf("%s: create chat failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
-	}
-	if resp.Data == nil || stringValue(resp.Data.ChatId) == "" {
-		return "", fmt.Errorf("%s: create chat returned no chat ID", p.tag())
-	}
-	return p.tag() + ":" + *resp.Data.ChatId, nil
-}
-
 // MirrorDestinationKey removes participant identity while retaining chat or
 // topic identity, so a proactive mirror has one stable destination.
 func (p *Platform) MirrorDestinationKey(sessionKey string) (string, error) {

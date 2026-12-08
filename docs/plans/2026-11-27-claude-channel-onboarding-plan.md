@@ -2,6 +2,8 @@
 
 本期只做 Lark（与飞书共用 `platform/feishu` 实现）。Telegram 的 Bot 不能建群，另行考虑。
 
+> **方向已调整（2026-12-07）。** 下面"用户怎么用"到"当前状态"描述的是已经实现的版本：由 cc-connect 自己建群。之后决定改为和 Codex 一致的流程：建群交给 dotfiles 的会话群脚本，cc-connect 只负责绑定。目标设计和待办见文末"下一步：改为与 Codex 一致的流程"。
+
 ## 用户怎么用
 
 1. **首次配置**运行 `cc-connect claude-channel setup --config <现有配置>`。向导沿用现有 Lark 应用和 Codex 项目，确认要拉进群的 Lark 账号，检查建群和收群消息的权限，并安装 `claude-connect` 启动命令。
@@ -94,22 +96,55 @@ task 流程指 `skills/task`（同一份也在 dotfiles 的 `agents/.agents/skil
 
 在 task 的工作目录里执行 `claude-connect` 并发消息，会多出一个 cc-connect 自建的群。它和 task 群是两个群，没有头像和描述，finish 不会清理它。task 群本身没法绑到 Claude 会话。
 
-### 已定的方向
+## Codex 会话的自动建群（已有）
 
-保留自动建群：每个 Claude 会话都有自己的群，靠之后改名来识别。
+dotfiles 里已经有"每个 Codex 主会话自动建群"的方案，见 dotfiles 的 `docs/codex-auto-lark-groups.md`。它和 task 流程共用同一套建群代码。
 
-### 待决定
+- **触发**：Codex 全局 hook（`SessionStart` 和 `UserPromptSubmit`，异步）调用 `codex-session-group --hook`。
+- **建群**：`ensure_session_group` 用 lark-cli Bot 建私有群，拉入用户和 cc-connect Bot。群描述写原生会话 ID，带随机头像，建完设免打扰。按会话 ID 加文件锁并写回执，建群结果不确定时拒绝重复创建。
+- **绑定**：调 cc-connect 本地命令 `workspace route` 和 `sessions attach`，再用 `status` 回读校验。
+- **过滤**：只处理主会话，子代理、临时线程和 exec 不建群。
+- **与 task 的关系**：task 查群也按会话 ID，所以自动建的群能被之后的显式 task 操作识别，不会出现第二个群。
 
-- task 群和 Claude 群是否要合并成一个。要合并的话需要其中一种：
-  - Claude Channel 提供显式绑定命令（给定 `feishu:<chat_id>` 和 Claude 会话 ID 做绑定、解绑、查状态，风格对齐 `sessions attach`），由 task 脚本在建群后调用，同时对这个会话关闭自动建群。
-  - 或者 task 流程不再自己建群，改为读取 Claude Channel 建的群（需要一个按会话 ID 查群的命令）。
-- 是否让自动建的群也带上 task 流程的约定：描述写会话 ID、头像、免打扰。`core.ChatCreator` 目前只有群名和成员两个参数，加这些需要扩接口。
-- 群名是否由 task 流程在 init 时改成 `<repo>-<slug>`。lark-cli Bot 不在这些群里，改名要用用户身份。
-- finish 时怎么处理 Claude 群和绑定。现在没有解绑，绑定文件只增不减。
-- task 流程是否需要支持以 Claude 会话为主会话。现在的 Plan 模式切换、排队提示、线程校验都依赖 Codex App Server。
+| | Codex | Claude Channel（已实现的版本） |
+|---|---|---|
+| 谁建群 | dotfiles 脚本，lark-cli Bot | cc-connect 服务，cc-connect Bot |
+| 何时建 | 会话启动时，提示词时补偿 | 第一条提示词 |
+| cc-connect 的角色 | 只绑定 | 建群加绑定 |
+| 描述、头像、免打扰、去重 | 有 | 无 |
+| 子会话过滤 | 有 | 无（只有经 `claude-connect` 启动的会话会注册） |
+| 消息镜像 | cc-connect 已有的 Codex 镜像 | 本分支新写的文本镜像 |
 
-### 建议的下一步
+## 下一步：改为与 Codex 一致的流程
 
-1. 在部署机上先完成"当前状态"里的真实 Lark 验证。
-2. 决定两个群是否合并。不合并的话，只需在 task init 里加一步用用户身份给 Claude 群改名。
-3. 要合并的话，先加回显式绑定命令和解绑，再改 task 脚本。
+**决定：** Claude 会话走和 Codex 相同的路。建群、头像、描述、免打扰和去重全部复用 dotfiles 的会话群脚本，cc-connect 只提供"把已有的群绑到 Claude 会话"。代价是不再开箱即用，需要 dotfiles 的脚本和 `lark-cli`。
+
+### cc-connect 这边要改的
+
+1. 加回显式绑定命令，风格对齐 `sessions attach`，输出 JSON 供脚本校验：
+   - `claude-channel attach`：给定会话键（`feishu:<chat_id>`）和 Claude 会话 ID 做绑定。同一个群已绑到别的会话、或同一个会话已绑到别的群时拒绝，不覆盖。
+   - `claude-channel detach`：解绑。
+   - `claude-channel status`：按会话键或会话 ID 查绑定和在线状态。
+2. 删掉 cc-connect 自己建群的代码：broker 里的 `ensureChat` 和它的触发点、`core.ChatCreator` 接口、飞书的 `CreateChat`，以及 setup 里的建群预检和测试群。
+3. setup 简化为：写 `[claude_channel]`（socket、项目、允许的账号）并安装 `claude-connect`。
+4. 未绑定的在线会话保持可用但不镜像。绑定是否要求会话在线需要定：Codex 的 `sessions attach` 会等镜像观察器就绪，这里建议允许先绑定、会话上线后生效，方便 hook 在启动早期调用。
+5. 保留不变的部分：共享 socket、启动器、按会话键前缀匹配、只转发配置账号的消息、离线和纯文本提示、文本镜像。
+
+### dotfiles 这边要改的
+
+1. 会话群脚本支持 Claude 会话：Claude Code 的 `SessionStart` 和 `UserPromptSubmit` hook 输入同样带 `session_id` 和 `cwd`，可以复用同一个入口，绑定一步改调 `claude-channel attach`。
+2. hook 的挂载方式二选一：
+   - 由 `claude-connect` 启动器在它注入的 `--settings` 里加上这个 hook，只有经启动器打开的会话才建群；
+   - 或者挂成 Claude Code 的全局 hook，脚本自己判断会话是否已在 Claude Channel 注册。
+   建议第一种，范围和现在一致，也不需要额外的子会话过滤。
+3. 主会话校验：Codex 用 `thread/read` 确认主会话，Claude 没有对应接口。走启动器注入 hook 时可以用"会话 ID 等于启动器生成的 ID"代替。
+4. 回执目录：现在是 `${CODEX_HOME}/session-groups/`，需要决定 Claude 会话是共用还是另放。
+5. task 流程是否支持以 Claude 会话为主会话另行决定。Plan 模式切换、排队提示和线程校验目前都依赖 Codex App Server。
+
+### 在部署机上的顺序
+
+1. 先用当前分支验证镜像本身：真实 Lark 上的入站、回复镜像、离线提示。这部分改方向后仍然保留，"当前状态"里和建群无关的几点照样要验证。
+2. 确认 `codex-session-group` 的 hook 已信任并能真实建群（它的文档里这一步也还没验收）。
+3. 改 cc-connect：加绑定命令，删自建群。
+4. 改 dotfiles 脚本，接上 Claude 的 hook。
+5. 端到端验收：新 Claude 会话得到一个带头像和描述的群，`--resume` 复用原群，同目录两个会话各有一个群，task 操作能按会话 ID 找到它。

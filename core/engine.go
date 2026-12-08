@@ -3024,7 +3024,15 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		routed, handled, err := e.inboundRoute(msg, content)
 		if err != nil {
 			slog.Warn("inbound route could not reach its session", "error", err)
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNativeSessionUnavailable))
+			var offline *InboundRouteOfflineError
+			switch {
+			case errors.As(err, &offline):
+				e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgNativeSessionOffline, offline.ResumeCommand))
+			case errors.Is(err, ErrInboundRouteTextOnly):
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNativeSessionTextOnly))
+			default:
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNativeSessionUnavailable))
+			}
 			return
 		}
 		if handled || routed != content && e.rejectBannedMessage(p, msg, routed) {

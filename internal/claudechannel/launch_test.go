@@ -21,13 +21,13 @@ func TestListenReplacesStaleSocketButNotLiveOne(t *testing.T) {
 	stale.SetUnlinkOnClose(false) // simulate a crashed broker
 	_ = stale.Close()
 
-	broker, err := Listen(socket)
+	broker, err := Listen(socket, nil, "owner")
 	if err != nil {
 		t.Fatalf("Listen over stale socket: %v", err)
 	}
 	defer broker.Close()
 
-	if second, err := Listen(socket); err == nil {
+	if second, err := Listen(socket, nil, "owner"); err == nil {
 		second.Close()
 		t.Fatal("Listen replaced a live socket")
 	}

@@ -60,6 +60,24 @@ type ReplyContextReconstructor interface {
 	ReconstructReplyCtx(sessionKey string) (any, error)
 }
 
+// ChatCreator creates a dedicated group chat containing the bot and the given
+// members. It returns the chat-level session key, which must remain
+// reconstructable by ReplyContextReconstructor and be a prefix of the session
+// keys of messages later received from that chat.
+type ChatCreator interface {
+	CreateChat(ctx context.Context, name string, memberIDs []string) (sessionKey string, err error)
+}
+
+// InboundRouteOfflineError is returned by an inbound route whose linked
+// session is not connected. ResumeCommand tells the user how to reopen it.
+type InboundRouteOfflineError struct{ ResumeCommand string }
+
+func (e *InboundRouteOfflineError) Error() string { return "linked session is offline" }
+
+// ErrInboundRouteTextOnly is returned by an inbound route that cannot accept
+// attachments.
+var ErrInboundRouteTextOnly = errors.New("linked session accepts text only")
+
 // ConversationMirrorDestination normalizes a participant-scoped session key
 // to the stable proactive destination used for external-turn mirrors. The
 // returned key must remain reconstructable by ReplyContextReconstructor.

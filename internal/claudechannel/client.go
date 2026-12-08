@@ -33,12 +33,11 @@ func request(ctx context.Context, socket string, input packet) (net.Conn, *json.
 	return conn, json.NewDecoder(conn), nil
 }
 
-func Control(socket, action, project, chat, sessionID string) ([]string, error) {
+// List returns the IDs of the connected Claude sessions.
+func List(socket string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	conn, decoder, err := request(ctx, socket, packet{
-		Action: action, Project: project, Chat: chat, SessionID: sessionID,
-	})
+	conn, decoder, err := request(ctx, socket, packet{Action: "list"})
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +151,8 @@ func receivePrompts(ctx context.Context, socket, id string, emit func(map[string
 func receiveConnected(ctx context.Context, socket, id string, emit func(map[string]any) error) error {
 	connectCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	conn, decoder, err := request(connectCtx, socket, packet{Action: "register", SessionID: id})
+	cwd, _ := os.Getwd()
+	conn, decoder, err := request(connectCtx, socket, packet{Action: "register", SessionID: id, Cwd: cwd})
 	if err != nil {
 		return err
 	}

@@ -3503,3 +3503,29 @@ func TestValidateTrackConfig_RejectsUnknownPolicy(t *testing.T) {
 		t.Fatal("unsafe track shared_write policy was accepted")
 	}
 }
+
+func TestSaveClaudeChannel_KeepsCommentsAndUpdatesInPlace(t *testing.T) {
+	writeTestConfig(t, "# keep this comment\n"+baseConfigTOML)
+
+	want := ClaudeChannelConfig{Socket: "/tmp/first.sock", Project: "demo", Invite: "ou_owner"}
+	if err := SaveClaudeChannel(want); err != nil {
+		t.Fatalf("SaveClaudeChannel() error: %v", err)
+	}
+	want.Socket = "/tmp/second.sock"
+	if err := SaveClaudeChannel(want); err != nil {
+		t.Fatalf("SaveClaudeChannel() update error: %v", err)
+	}
+
+	if got := readTestConfig(t).ClaudeChannel; got != want {
+		t.Fatalf("ClaudeChannel = %+v, want %+v", got, want)
+	}
+	cfg, err := Load(ConfigPath)
+	if err != nil || len(cfg.Projects) != 1 {
+		t.Fatalf("config no longer loads: %v", err)
+	}
+	raw, _ := os.ReadFile(ConfigPath)
+	block := "[claude_channel]\nsocket = \"/tmp/second.sock\"\nproject = \"demo\"\ninvite = \"ou_owner\"\n\n[[projects]]"
+	if !strings.Contains(string(raw), "# keep this comment") || !strings.Contains(string(raw), block) {
+		t.Fatalf("config was not patched in place:\n%s", raw)
+	}
+}

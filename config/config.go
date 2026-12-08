@@ -83,10 +83,18 @@ var configMu sync.Mutex
 // ConfigPath stores the path to the config file for saving
 var ConfigPath string
 
+// ClaudeChannelConfig bridges native Claude CLI sessions to dedicated chats.
+// It is written by `cc-connect claude-channel setup`.
+type ClaudeChannelConfig struct {
+	Socket  string `toml:"socket,omitempty"`  // absolute Unix socket path
+	Project string `toml:"project,omitempty"` // project whose platform hosts the chats
+	Invite  string `toml:"invite,omitempty"`  // platform user ID added to each chat
+}
+
 type Config struct {
-	DataDir            string `toml:"data_dir"` // session store directory, default ~/.cc-connect
-	AttachmentSend     string `toml:"attachment_send"`
-	NativeClaudeSocket string `toml:"native_claude_socket,omitempty"`
+	DataDir        string              `toml:"data_dir"` // session store directory, default ~/.cc-connect
+	AttachmentSend string              `toml:"attachment_send"`
+	ClaudeChannel  ClaudeChannelConfig `toml:"claude_channel"`
 	// Quiet is legacy: when true and [display] does not set thinking_messages / tool_messages,
 	// engines behave as if those flags were false. Per-project quiet overrides when set.
 	Quiet              *bool                   `toml:"quiet,omitempty"`
@@ -3077,6 +3085,19 @@ func patchTopLevelField(key, value string) error {
 	return writeRawConfig(joinConfigLines(lines, hadTrailing))
 }
 
+// SaveClaudeChannel persists the [claude_channel] table without disturbing
+// the rest of the file.
+func SaveClaudeChannel(c ClaudeChannelConfig) error {
+	configMu.Lock()
+	defer configMu.Unlock()
+	for _, field := range [][2]string{{"socket", c.Socket}, {"project", c.Project}, {"invite", c.Invite}} {
+		if err := patchSectionField("claude_channel", field[0], quoteTomlString(field[1])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // patchSectionField does a surgical text-level update of a single key
 // under a given [section] in the config file. The caller must hold configMu.
 func patchSectionField(section, key, tomlValue string) error {
@@ -3377,6 +3398,10 @@ func upsertTomlRawKey(lines []string, start, end int, key, rawValue string) []st
 	insertAt := end + 1
 	if insertAt < start {
 		insertAt = start
+	}
+	// Keep the new key next to the section's keys, above trailing blank lines.
+	for insertAt > start && strings.TrimSpace(lines[insertAt-1]) == "" {
+		insertAt--
 	}
 	return insertLines(lines, insertAt, []string{fmt.Sprintf("%s = %s", key, rawValue)})
 }

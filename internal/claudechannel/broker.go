@@ -22,8 +22,7 @@ import (
 type packet struct {
 	Action    string   `json:"action"`
 	SessionID string   `json:"session_id,omitempty"`
-	Project   string   `json:"project,omitempty"`
-	Chat      string   `json:"chat,omitempty"`
+	Cwd       string   `json:"cwd,omitempty"`
 	Event     string   `json:"event,omitempty"`
 	TurnID    string   `json:"turn_id,omitempty"`
 	Text      string   `json:"text,omitempty"`
@@ -31,14 +30,16 @@ type packet struct {
 	Sessions  []string `json:"sessions,omitempty"`
 }
 
+// binding ties one Claude session to the chat created for it. Chat is a
+// chat-level session key; participant- or thread-scoped keys extend it.
 type binding struct {
-	Project   string `json:"project"`
 	Chat      string `json:"chat"`
 	SessionID string `json:"session_id"`
 }
 
 type peer struct {
 	conn net.Conn
+	cwd  string
 	mu   sync.Mutex
 }
 
@@ -51,25 +52,24 @@ func (p *peer) send(text string) error {
 	return json.NewEncoder(p.conn).Encode(packet{Action: "prompt", Text: text})
 }
 
-type sink struct {
-	cancel context.CancelFunc
-	events chan packet
-}
-
 type Broker struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	listener     *net.UnixListener
 	bindingsPath string
+	platforms    []core.Platform
+	invite       string
 
-	mu        sync.Mutex
-	peers     map[string]*peer
-	platforms map[string]map[string]core.Platform
-	bindings  []binding
-	sinks     map[string]*sink
+	mu       sync.Mutex
+	peers    map[string]*peer
+	bindings []binding
+	creating map[string]bool // sessions whose chat is being created
+	sinks    map[string]chan packet
 }
 
-func Listen(path string) (*Broker, error) {
+// Listen serves Claude sessions on a private Unix socket. Each new session
+// gets its own chat on one of platforms, with invite as its member.
+func Listen(path string, platforms []core.Platform, invite string) (*Broker, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("Claude Channel socket path must be absolute")
 	}
@@ -108,8 +108,9 @@ func Listen(path string) (*Broker, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Broker{
 		ctx: ctx, cancel: cancel, listener: listener, bindingsPath: bindingsPath,
-		peers: make(map[string]*peer), platforms: make(map[string]map[string]core.Platform),
-		bindings: bindings, sinks: make(map[string]*sink),
+		platforms: platforms, invite: invite,
+		peers: make(map[string]*peer), bindings: bindings, sinks: make(map[string]chan packet),
+		creating: make(map[string]bool),
 	}
 	go b.accept()
 	return b, nil
@@ -148,19 +149,9 @@ func (b *Broker) Close() {
 	}
 }
 
-func (b *Broker) AddProject(name string, platforms []core.Platform) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	projectPlatforms := make(map[string]core.Platform)
-	for _, p := range platforms {
-		projectPlatforms[p.Name()] = p
-	}
-	b.platforms[name] = projectPlatforms
-}
-
-// Route takes over a bound chat. Commands remain available to the project
+// Route takes over a session's chat. Commands remain available to the project
 // engine; /codex <prompt> explicitly sends text to its configured agent.
-func (b *Broker) Route(project string, msg *core.Message, content string) (string, bool, error) {
+func (b *Broker) Route(msg *core.Message, content string) (string, bool, error) {
 	text := strings.TrimSpace(content)
 	command, commandArgs, _ := strings.Cut(text, " ")
 	if msg.IsPermissionResponse || msg.IsCardAction || strings.HasPrefix(text, "!") ||
@@ -169,23 +160,27 @@ func (b *Broker) Route(project string, msg *core.Message, content string) (strin
 	}
 	b.mu.Lock()
 	var target *peer
-	bound := false
+	sessionID := ""
 	for _, binding := range b.bindings {
-		if binding.Project == project && binding.Chat == msg.SessionKey {
-			bound = true
-			target = b.peers[binding.SessionID]
+		if msg.SessionKey == binding.Chat || strings.HasPrefix(msg.SessionKey, binding.Chat+":") {
+			sessionID = binding.SessionID
+			target = b.peers[sessionID]
 			break
 		}
 	}
 	b.mu.Unlock()
-	if !bound {
+	if sessionID == "" {
 		return content, false, nil
 	}
 	if command == "/codex" {
 		return strings.TrimSpace(commandArgs), commandArgs == "", nil
 	}
+	if msg.UserID != b.invite {
+		slog.Warn("Claude Channel ignored a message from another chat member", "user", msg.UserID)
+		return "", true, nil
+	}
 	if len(msg.Images) > 0 || len(msg.Files) > 0 || msg.Audio != nil || msg.Location != nil {
-		return "", true, fmt.Errorf("Claude Channel accepts text only")
+		return "", true, core.ErrInboundRouteTextOnly
 	}
 	if strings.TrimSpace(msg.ExtraContent) != "" {
 		text = strings.TrimSpace(msg.ExtraContent + "\n" + text)
@@ -194,7 +189,7 @@ func (b *Broker) Route(project string, msg *core.Message, content string) (strin
 		return "", true, nil
 	}
 	if target == nil {
-		return "", true, fmt.Errorf("bound Claude session is offline")
+		return "", true, &core.InboundRouteOfflineError{ResumeCommand: "claude-connect --resume " + sessionID}
 	}
 	return "", true, target.send(text)
 }
@@ -218,16 +213,12 @@ func (b *Broker) handle(conn *net.UnixConn) {
 		return
 	}
 	if request.Action == "register" {
-		b.register(conn, decoder, request.SessionID)
+		b.register(conn, decoder, request)
 		return
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	reply := packet{Action: "ok"}
 	switch request.Action {
-	case "bind", "unbind":
-		if err := b.changeBinding(request); err != nil {
-			reply = packet{Action: "error", Error: err.Error()}
-		}
 	case "list":
 		b.mu.Lock()
 		for id := range b.peers {
@@ -236,6 +227,13 @@ func (b *Broker) handle(conn *net.UnixConn) {
 		b.mu.Unlock()
 		slices.Sort(reply.Sessions)
 	case "event":
+		// The chat appears with the session's first prompt, so a Claude that
+		// is opened and closed unused leaves nothing behind.
+		if request.Event == "UserPromptSubmit" {
+			if err := b.ensureChat(request.SessionID); err != nil {
+				slog.Error("Claude Channel could not create a chat for the session", "session", request.SessionID, "error", err)
+			}
+		}
 		b.mirror(request)
 	default:
 		reply = packet{Action: "error", Error: "unknown Claude Channel request"}
@@ -250,13 +248,14 @@ func validID(id string) bool {
 	return err == nil && parsed.String() == id
 }
 
-func (b *Broker) register(conn *net.UnixConn, decoder *json.Decoder, id string) {
+func (b *Broker) register(conn *net.UnixConn, decoder *json.Decoder, request packet) {
+	id := request.SessionID
 	if !validID(id) {
 		_ = json.NewEncoder(conn).Encode(packet{Action: "error", Error: "invalid Claude session ID"})
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
-	p := &peer{conn: conn}
+	p := &peer{conn: conn, cwd: request.Cwd}
 	p.mu.Lock()
 	b.mu.Lock()
 	if b.ctx.Err() != nil || b.peers[id] != nil {
@@ -283,41 +282,53 @@ func (b *Broker) register(conn *net.UnixConn, decoder *json.Decoder, id string) 
 	_ = decoder.Decode(&unexpected)
 }
 
-func (b *Broker) changeBinding(request packet) error {
+// ensureChat creates and binds a chat for a connected session that has none.
+// Resumed sessions keep the chat already saved for their ID.
+func (b *Broker) ensureChat(id string) error {
+	b.mu.Lock()
+	p := b.peers[id]
+	bound := slices.ContainsFunc(b.bindings, func(existing binding) bool { return existing.SessionID == id })
+	if p == nil || bound || b.creating[id] {
+		b.mu.Unlock()
+		return nil
+	}
+	b.creating[id] = true
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		delete(b.creating, id)
+		b.mu.Unlock()
+	}()
+	cwd := p.cwd
+	var creator core.ChatCreator
+	for _, p := range b.platforms {
+		if c, ok := p.(interface {
+			core.ChatCreator
+			core.ReplyContextReconstructor
+		}); ok {
+			creator = c
+			break
+		}
+	}
+	if creator == nil {
+		return fmt.Errorf("project has no platform that can create chats")
+	}
+	ctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
+	defer cancel()
+	chat, err := creator.CreateChat(ctx, filepath.Base(cwd)+" · "+id[:8], []string{b.invite})
+	if err != nil {
+		return err
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
-	next := slices.DeleteFunc(slices.Clone(b.bindings), func(existing binding) bool {
-		return existing.Project == request.Project && existing.Chat == request.Chat
-	})
-	if request.Action == "bind" {
-		if b.peers[request.SessionID] == nil {
-			return fmt.Errorf("Claude session is not connected")
-		}
-		if _, err := b.platformFor(request.Project, request.Chat); err != nil {
-			return err
-		}
-		for _, existing := range next {
-			if existing.SessionID == request.SessionID {
-				return fmt.Errorf("Claude session is already bound to a different chat")
-			}
-		}
-		next = append(next, binding{Project: request.Project, Chat: request.Chat, SessionID: request.SessionID})
-	}
+	next := append(slices.Clone(b.bindings), binding{Chat: chat, SessionID: id})
 	data, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
 	if err := core.AtomicWriteFile(b.bindingsPath, data, 0600); err != nil {
 		return fmt.Errorf("save Claude Channel bindings: %w", err)
-	}
-	for _, old := range b.bindings {
-		if old.Project == request.Project && old.Chat == request.Chat {
-			if s := b.sinks[old.SessionID]; s != nil {
-				s.cancel()
-				delete(b.sinks, old.SessionID)
-			}
-		}
 	}
 	b.bindings = next
 	return nil
@@ -328,16 +339,14 @@ type reconstructingPlatform interface {
 	core.ReplyContextReconstructor
 }
 
-func (b *Broker) platformFor(project, chat string) (reconstructingPlatform, error) {
-	name, session, ok := strings.Cut(chat, ":")
-	if !ok || session == "" {
-		return nil, fmt.Errorf("use a complete platform session key")
+func (b *Broker) platformFor(chat string) (reconstructingPlatform, error) {
+	name, _, _ := strings.Cut(chat, ":")
+	for _, p := range b.platforms {
+		if r, ok := p.(reconstructingPlatform); ok && p.Name() == name {
+			return r, nil
+		}
 	}
-	p, ok := b.platforms[project][name].(reconstructingPlatform)
-	if !ok {
-		return nil, fmt.Errorf("project has no matching platform that can reach the bound chat")
-	}
-	return p, nil
+	return nil, fmt.Errorf("project has no matching platform that can reach the bound chat")
 }
 
 func (b *Broker) mirror(event packet) {
@@ -350,9 +359,9 @@ func (b *Broker) mirror(event packet) {
 		if binding.SessionID != event.SessionID {
 			continue
 		}
-		s := b.sinks[event.SessionID]
-		if s == nil {
-			reconstructor, err := b.platformFor(binding.Project, binding.Chat)
+		events := b.sinks[event.SessionID]
+		if events == nil {
+			reconstructor, err := b.platformFor(binding.Chat)
 			if err != nil {
 				slog.Warn("Claude Channel mirror platform unavailable", "error", err)
 				return
@@ -362,13 +371,12 @@ func (b *Broker) mirror(event packet) {
 				slog.Warn("Claude Channel could not reconstruct bound chat", "error", err)
 				return
 			}
-			ctx, cancel := context.WithCancel(b.ctx)
-			s = &sink{cancel: cancel, events: make(chan packet, 128)}
-			b.sinks[event.SessionID] = s
-			go renderMirror(ctx, reconstructor, replyCtx, s.events)
+			events = make(chan packet, 128)
+			b.sinks[event.SessionID] = events
+			go renderMirror(b.ctx, reconstructor, replyCtx, events)
 		}
 		select {
-		case s.events <- event:
+		case events <- event:
 		default:
 			slog.Warn("Claude Channel mirror queue full", "event", event.Event)
 		}

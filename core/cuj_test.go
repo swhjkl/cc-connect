@@ -3700,6 +3700,10 @@ func TestCUJ_H5_LinkedAndProjectSessionsShareChat(t *testing.T) {
 			return "project prompt", false, nil
 		case "native offline":
 			return "", true, errors.New("link offline")
+		case "native resumable":
+			return "", true, &InboundRouteOfflineError{ResumeCommand: "resume-me"}
+		case "native attachment":
+			return "", true, ErrInboundRouteTextOnly
 		default:
 			return content, false, nil
 		}
@@ -3719,5 +3723,14 @@ func TestCUJ_H5_LinkedAndProjectSessionsShareChat(t *testing.T) {
 	env.userSends("erin", "native offline")
 	if !env.sentContains("The linked session could not accept this message.") {
 		t.Fatal("offline link should remain visible in chat")
+	}
+
+	env.userSends("erin", "native resumable")
+	if !env.sentContains("`resume-me`") {
+		t.Fatal("offline session should tell the user how to reopen it")
+	}
+	env.userSends("erin", "native attachment")
+	if !env.sentContains("accepts text only") {
+		t.Fatal("attachments should be reported as unsupported, not offline")
 	}
 }

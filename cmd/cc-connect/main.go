@@ -356,14 +356,8 @@ func main() {
 
 	setupLogger(cfg.Log.Level, logWriter)
 
-	var nativeClaude *claudechannel.Broker
-	if cfg.NativeClaudeSocket != "" {
-		nativeClaude, err = claudechannel.Listen(cfg.NativeClaudeSocket)
-		if err != nil {
-			slog.Error("Claude Channel startup failed", "error", err)
-			os.Exit(1)
-		}
-	}
+	var claudeEngine *core.Engine
+	var claudePlatforms []core.Platform
 
 	// run_as_user preflight + isolation audit. MUST run before any engine
 	// or agent is constructed. If any project fails, abort startup
@@ -438,12 +432,8 @@ func main() {
 		}
 
 		engine := core.NewEngine(proj.Name, agent, platforms, sessionFile, lang)
-		if nativeClaude != nil {
-			project := proj.Name
-			nativeClaude.AddProject(project, platforms)
-			engine.SetInboundRoute(func(msg *core.Message, content string) (string, bool, error) {
-				return nativeClaude.Route(project, msg, content)
-			})
+		if proj.Name == cfg.ClaudeChannel.Project {
+			claudeEngine, claudePlatforms = engine, platforms
 		}
 		trackCfg := config.EffectiveTrack(&proj)
 		engine.SetTrackCfg(core.TrackCfg{
@@ -1044,6 +1034,19 @@ func main() {
 			heartbeatSched.Register(proj.Name, hbCfg, engines[i], effectiveWorkDirs[i])
 		}
 		engines[i].SetHeartbeatScheduler(heartbeatSched)
+	}
+
+	// A Claude Channel failure only disables that feature.
+	var nativeClaude *claudechannel.Broker
+	if cc := cfg.ClaudeChannel; cc.Socket != "" {
+		if claudeEngine == nil || cc.Invite == "" {
+			slog.Error("Claude Channel disabled: run `cc-connect claude-channel setup`")
+		} else if broker, err := claudechannel.Listen(cc.Socket, claudePlatforms, cc.Invite); err != nil {
+			slog.Error("Claude Channel disabled", "error", err)
+		} else {
+			nativeClaude = broker
+			claudeEngine.SetInboundRoute(broker.Route)
+		}
 	}
 
 	var startErrors []error

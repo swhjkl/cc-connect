@@ -216,6 +216,8 @@ const (
 	MsgError                     MsgKey = "error"
 	MsgSessionNotFound           MsgKey = "session_not_found"
 	MsgNativeSessionUnavailable  MsgKey = "native_session_unavailable"
+	MsgNativeSessionOffline      MsgKey = "native_session_offline"
+	MsgNativeSessionTextOnly     MsgKey = "native_session_text_only"
 	MsgFailedToStartAgentSession MsgKey = "failed_to_start_agent_session"
 	MsgResumeFailed              MsgKey = "failed_to_resume_agent_session"
 	MsgFailedToDeleteSession     MsgKey = "failed_to_delete_session"
@@ -942,6 +944,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "綁定的會話暫時無法接收這條訊息。",
 		LangJapanese:           "リンク先のセッションがこのメッセージを受信できませんでした。",
 		LangSpanish:            "La sesión vinculada no pudo recibir este mensaje.",
+	},
+	MsgNativeSessionOffline: {
+		LangEnglish:            "The linked session is offline. Reopen it with:\n`%s`",
+		LangChinese:            "绑定的会话已离线。用下面的命令重新打开：\n`%s`",
+		LangTraditionalChinese: "綁定的會話已離線。用下面的命令重新開啟：\n`%s`",
+		LangJapanese:           "リンク先のセッションはオフラインです。次のコマンドで再開してください：\n`%s`",
+		LangSpanish:            "La sesión vinculada está desconectada. Ábrela de nuevo con:\n`%s`",
+	},
+	MsgNativeSessionTextOnly: {
+		LangEnglish:            "The linked session accepts text only.",
+		LangChinese:            "绑定的会话目前只支持文本。",
+		LangTraditionalChinese: "綁定的會話目前只支援文字。",
+		LangJapanese:           "リンク先のセッションはテキストのみ対応しています。",
+		LangSpanish:            "La sesión vinculada solo acepta texto.",
 	},
 	MsgFailedToStartAgentSession: {
 		LangEnglish:            "❌ Error: failed to start agent session",

@@ -281,12 +281,6 @@ func Launch(socket, resume string, extraArgs []string) error {
 	if err := os.Setenv(SessionEnv, id); err != nil {
 		return err
 	}
-	// Claude moves a session to the background by forking it under a new ID,
-	// and a background session loads no development channel: it would keep
-	// mirroring but never hear the chat. Keep the session in this terminal.
-	if err := os.Setenv("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1"); err != nil {
-		return err
-	}
 	if err := syscall.Exec(claude, argv, os.Environ()); err != nil {
 		return fmt.Errorf("run Claude Channel session: %w", err)
 	}

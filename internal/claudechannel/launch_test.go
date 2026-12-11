@@ -43,13 +43,19 @@ func TestLaunchReplacesLauncherProcess(t *testing.T) {
 	}
 	bin := t.TempDir()
 	pidFile := filepath.Join(bin, "pid")
-	script := "#!/bin/sh\necho $$ \"$" + SessionEnv + "\" \"$2\" \"$CLAUDE_CODE_DISABLE_AGENT_VIEW\" > \"$CC_CLAUDE_PID_FILE\"\nexit 7\n"
+	script := "#!/bin/sh\necho $$ \"$" + SessionEnv + "\" \"$2\" \"${CLAUDE_CODE_DISABLE_AGENT_VIEW:-unset}\" > \"$CC_CLAUDE_PID_FILE\"\nexit 7\n"
 	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestLaunchReplacesLauncherProcess$")
-	cmd.Env = append(os.Environ(),
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "CLAUDE_CODE_DISABLE_AGENT_VIEW=") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = append(env,
 		"CC_CLAUDE_LAUNCH_HELPER=1",
 		SessionEnv+"=inherited-from-an-outer-session",
 		"CC_CLAUDE_SOCKET="+shortSocket(t),
@@ -75,8 +81,9 @@ func TestLaunchReplacesLauncherProcess(t *testing.T) {
 	if !validID(fields[1]) || fields[1] != fields[2] {
 		t.Fatalf("session sees ID %q, but Claude was started as %q", fields[1], fields[2])
 	}
-	// A session moved to the background would stop hearing its chat.
-	if fields[3] != "1" {
-		t.Fatalf("agent view switch = %q, want it disabled", fields[3])
+	// Disabling the agent view leaks into every tool the session runs and
+	// breaks `claude agents`, which peers use to find this session.
+	if fields[3] != "unset" {
+		t.Fatalf("agent view switch = %q, want it left unset", fields[3])
 	}
 }
